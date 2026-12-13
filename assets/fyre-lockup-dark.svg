@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 602 260" width="602" height="260" role="img" aria-label="fyre">
+  <defs>
+    <linearGradient id="fyre-back" x1="256" y1="444" x2="256" y2="170" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#9E123F"/>
+      <stop offset="52%" stop-color="#D9264E"/>
+      <stop offset="100%" stop-color="#F5476B"/>
+    </linearGradient>
+    <linearGradient id="fyre-mid" x1="256" y1="422" x2="262" y2="70" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E52E42" stop-opacity="0.93"/>
+      <stop offset="48%" stop-color="#FF5A1F" stop-opacity="0.91"/>
+      <stop offset="100%" stop-color="#FFA326" stop-opacity="0.95"/>
+    </linearGradient>
+    <linearGradient id="fyre-mid-sheen" x1="210" y1="90" x2="310" y2="330" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFF2CC" stop-opacity="0.28"/>
+      <stop offset="45%" stop-color="#FFB703" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#FF5A1F" stop-opacity="0.0"/>
+    </linearGradient>
+    <linearGradient id="fyre-front" x1="256" y1="394" x2="256" y2="196" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF7A00"/>
+      <stop offset="54%" stop-color="#FFB703"/>
+      <stop offset="100%" stop-color="#FFF2B2"/>
+    </linearGradient>
+    <linearGradient id="fyre-edge-back" x1="256" y1="170" x2="256" y2="444" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF8DA6" stop-opacity="0.48"/>
+      <stop offset="100%" stop-color="#7C0B30" stop-opacity="0.22"/>
+    </linearGradient>
+    <linearGradient id="fyre-edge-mid" x1="256" y1="70" x2="256" y2="422" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFEBB8" stop-opacity="0.72"/>
+      <stop offset="100%" stop-color="#FF5A1F" stop-opacity="0.20"/>
+    </linearGradient>
+    <linearGradient id="fyre-edge-front" x1="256" y1="196" x2="256" y2="394" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFF9DF" stop-opacity="0.88"/>
+      <stop offset="100%" stop-color="#FF8A00" stop-opacity="0.26"/>
+    </linearGradient>
+    <filter id="fyre-plane-shadow" x="-16%" y="-16%" width="132%" height="132%">
+      <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#1A020B" flood-opacity="0.38"/>
+    </filter>
+  </defs>
+
+  <!-- Faceted Glass Planes mark -->
+  <g transform="translate(2, 7) scale(0.48)">
+    <path
+      d="M 256 444 L 144 394 C 136 390, 130 382, 127 373 L 104 286 C 101 277, 103 268, 107 260 L 156 174 C 161 166, 173 166, 178 174 L 256 294 L 334 174 C 339 166, 351 166, 356 174 L 405 260 C 409 268, 411 277, 408 286 L 385 373 C 382 382, 376 390, 368 394 Z"
+      fill="url(#fyre-back)" stroke="url(#fyre-edge-back)" stroke-width="2.5" stroke-linejoin="round"
+    />
+    <g filter="url(#fyre-plane-shadow)">
+      <path
+        d="M 256 422 L 166 373 C 159 369, 154 362, 152 354 L 140 288 C 138 278, 140 268, 146 260 L 215 162 L 234 78 C 236 68, 249 65, 255 73 L 323 150 C 328 156, 332 163, 334 171 L 370 274 C 373 283, 372 293, 368 302 L 356 354 C 354 362, 349 369, 342 373 Z"
+        fill="url(#fyre-mid)" stroke="url(#fyre-edge-mid)" stroke-width="3" stroke-linejoin="round"
+      />
+      <path d="M 244 82 L 319 154 L 256 268 L 154 276 L 218 166 Z" fill="url(#fyre-mid-sheen)"/>
+    </g>
+    <path
+      d="M 256 394 L 197 355 C 191 351, 188 343, 189 336 L 197 286 C 198 279, 201 272, 205 266 L 254 200 C 259 193, 270 196, 271 204 L 283 251 L 313 284 C 319 290, 322 299, 321 308 L 315 343 C 314 350, 310 356, 304 360 Z"
+      fill="url(#fyre-front)" stroke="url(#fyre-edge-front)" stroke-width="3" stroke-linejoin="round" filter="url(#fyre-plane-shadow)"
+    />
+  </g>
+
+  <!-- Outlined lowercase "fyre" wordmark (Avenir Next Bold, font-independent paths) -->
+  <g transform="translate(238, 48) scale(0.74)">
+    <path
+      fill="#F8FAFC"
+      fill-rule="nonzero"
+      d="M 82.06 30.80 Q 80.08 30.14 77.44 29.70 Q 74.80 29.26 72.16 29.26 Q 67.10 29.26 64.02 31.02 Q 60.94 32.78 59.18 35.75 Q 57.42 38.72 56.76 42.46 Q 56.10 46.20 56.10 49.94 L 56.10 60.94 L 80.52 60.94 L 80.52 88.00 L 56.10 88.00 L 56.10 170.50 L 20.02 170.50 L 20.02 88.00 L 0.00 88.00 L 0.00 60.94 L 20.02 60.94 L 20.02 50.38 Q 20.02 40.26 22.22 31.13 Q 24.42 22.00 29.81 15.07 Q 35.20 8.14 44.33 4.07 Q 53.46 0.00 67.10 0.00 Q 71.72 0.00 76.23 0.55 Q 80.74 1.10 84.48 2.20 Z M 159.98 187.00 Q 156.68 195.58 152.61 202.29 Q 148.54 209.00 142.93 213.73 Q 137.32 218.46 129.73 220.88 Q 122.14 223.30 111.80 223.30 Q 106.74 223.30 101.35 222.64 Q 95.96 221.98 92.00 220.88 L 95.96 190.52 Q 98.60 191.40 101.79 191.95 Q 104.98 192.50 107.62 192.50 Q 115.98 192.50 119.72 188.65 Q 123.46 184.80 126.10 177.76 L 129.62 168.74 L 83.86 60.94 L 123.90 60.94 L 148.32 131.34 L 148.98 131.34 L 170.76 60.94 L 209.04 60.94 Z M 297.96 90.42 Q 295.54 89.76 293.23 89.54 Q 290.92 89.32 288.72 89.32 Q 281.46 89.32 276.51 91.96 Q 271.56 94.60 268.59 98.34 Q 265.62 102.08 264.30 106.48 Q 262.98 110.88 262.98 114.18 L 262.98 170.50 L 226.90 170.50 L 226.90 60.94 L 261.66 60.94 L 261.66 76.78 L 262.10 76.78 Q 266.28 68.42 273.98 63.14 Q 281.68 57.86 291.80 57.86 Q 294.00 57.86 296.09 58.08 Q 298.18 58.30 299.50 58.74 Z M 389.52 103.18 Q 389.52 94.60 384.13 88.44 Q 378.74 82.28 367.96 82.28 Q 362.68 82.28 358.28 83.93 Q 353.88 85.58 350.58 88.44 Q 347.28 91.30 345.30 95.15 Q 343.32 99.00 343.10 103.18 Z M 422.74 117.04 Q 422.74 119.24 422.74 121.44 Q 422.74 123.64 422.52 125.62 L 343.10 125.62 Q 343.54 130.24 345.85 133.98 Q 348.16 137.72 351.79 140.47 Q 355.42 143.22 359.93 144.76 Q 364.44 146.30 369.28 146.30 Q 377.86 146.30 383.80 143.11 Q 389.74 139.92 393.48 134.86 L 418.56 150.70 Q 410.86 161.92 398.21 167.97 Q 385.56 174.02 368.84 174.02 Q 356.52 174.02 345.52 170.17 Q 334.52 166.32 326.27 158.95 Q 318.02 151.58 313.29 140.80 Q 308.56 130.02 308.56 116.16 Q 308.56 102.74 313.18 91.85 Q 317.80 80.96 325.72 73.37 Q 333.64 65.78 344.42 61.60 Q 355.20 57.42 367.74 57.42 Q 379.84 57.42 389.96 61.49 Q 400.08 65.56 407.34 73.26 Q 414.60 80.96 418.67 91.96 Q 422.74 102.96 422.74 117.04 Z"
+    />
+  </g>
+</svg>

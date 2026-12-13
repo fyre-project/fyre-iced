@@ -1,0 +1,13 @@
+[package]
+name = "fyre-showcase-kit"
+description = "Layer 4 Fyre Iced 16-route showcase fixtures, controller, and syntax-highlighted 3-tab source inspector"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+fyre-bridge.workspace = true
+fyre-iced.workspace = true
+iced.workspace = true

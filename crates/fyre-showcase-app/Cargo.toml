@@ -1,0 +1,18 @@
+[package]
+name = "fyre-showcase-app"
+description = "Layer 4 Fyre Iced native desktop showcase application"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "fyre-iced"
+path = "src/main.rs"
+
+[dependencies]
+fyre-bridge.workspace = true
+fyre-iced.workspace = true
+fyre-showcase-kit.workspace = true
+iced.workspace = true
