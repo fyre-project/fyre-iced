@@ -10,12 +10,12 @@ use fyre_bridge::{
     FyreDialogResponse, FyreFontDisplay, FyreFontFacePayload, FyreFontStyle, FyreHost,
     FyreInputEvent, FyreLifecyclePresentation, FyreLifecycleTemplateKind, FyreNodeId,
     FyrePresentationHint, FyreReachabilityState, FyreSubtreeNode, FyreTabId, RenderCommit,
-    RenderOp, VSS_GENERIC_MEDIA_TYPE, VSS_MEDIA_TYPE, diag_codes,
+    RenderOp, VSS_GENERIC_MEDIA_TYPE, diag_codes,
 };
 use fyre_iced::{
     AsyncImagePhase, FyreAriaMetadata, FyreEngine, FyreFontRegistry, FyreImageLoader,
-    FyreLifecycleContext, FyreMessage, FyreNodeStore, IcedStyleRegistry, MAX_FROZEN_SNAPSHOTS,
-    NavigationCoordinator, SafeAttributes, is_radio_selected,
+    FyreLifecycleContext, FyreMessage, FyreNodeStore, IcedProfilePresets, IcedStyleRegistry,
+    MAX_FROZEN_SNAPSHOTS, NavigationCoordinator, SafeAttributes, VSS_MEDIA_TYPE, is_radio_selected,
 };
 use iced::Color;
 use iced::widget::{text, text_editor};
@@ -24,12 +24,12 @@ use iced::widget::{text, text_editor};
 fn cat2_boot_immutable_manifest_custom_views_modifiers_and_case_lookup() {
     let mut engine = FyreEngine::with_local_mock(FyreClientProfile::cosmic_wayland());
 
-    // Reject lowercase reserved envelope tags before boot (`FYRE-TAG-003`).
-    for reserved in ["vml", "head", "body", "script", "style", "link", "title", "meta"] {
+    // Reject lowercase reserved envelope tags before boot (`FYRE-TAG-004`).
+    for reserved in ["vml", "head", "body", "script", "style", "link", "title", "meta", "template"] {
         let err = engine
             .register_view(reserved, None, Arc::new(|_| text("no").into()))
             .expect_err("reserved tag rejected");
-        assert_eq!(err.code, diag_codes::TAG_CONTEXT);
+        assert_eq!(err.code, diag_codes::TAG_RESERVED);
     }
 
     // PascalCase `<Link>` and `<Title>` are built-in and valid.
@@ -169,9 +169,9 @@ fn cat4_store_2000_depth_sequence_gap_wraparound_and_dag_rejection() {
     };
     let out0 = store.apply_commit(&bad_zero, None);
     assert!(!out0.applied && out0.needs_resync);
-    assert_eq!(out0.diagnostics[0].code, diag_codes::BRIDGE_ERROR);
+    assert_eq!(out0.diagnostics[0].code, diag_codes::BRIDGE_PROTOCOL);
 
-    // 2,000-depth ResetDocument, snapshot, and teardown.
+    // 2,000-depth ReplaceRoot, snapshot, and teardown.
     let mut deep = FyreSubtreeNode::element(FyreNodeId(2001), "Text")
         .with_children(vec![FyreSubtreeNode::text(FyreNodeId(2002), "leaf")]);
     for id in (1..=2000u64).rev() {
@@ -183,7 +183,7 @@ fn cat4_store_2000_depth_sequence_gap_wraparound_and_dag_rejection() {
             sequence: u64::MAX,
             timestamp_ns: 0,
             style_table: Vec::new(),
-            ops: vec![RenderOp::ResetDocument { root: deep }],
+            ops: vec![RenderOp::ReplaceRoot { root: deep }],
             diagnostics: Vec::new(),
         },
         None,
@@ -222,7 +222,7 @@ fn cat4_store_2000_depth_sequence_gap_wraparound_and_dag_rejection() {
         None,
     );
     assert!(!out_gap.applied && out_gap.needs_resync);
-    assert_eq!(out_gap.diagnostics[0].code, diag_codes::BRIDGE_ERROR);
+    assert_eq!(out_gap.diagnostics[0].code, diag_codes::BRIDGE_PROTOCOL);
 
     store.clear();
     assert!(store.is_empty());
@@ -351,7 +351,7 @@ fn cat6_vss_1_0_cascade_supports_probe_lifo_and_vss_section_11() {
     let tab = engine.open_tab(Some("/vss-test"));
 
     let box_node = engine.tab(tab).unwrap().store.find_by_attr_id("box").unwrap();
-    let stmts = &engine.tab(tab).unwrap().store.node(box_node).unwrap().resolved_style_statements;
+    let stmts = &engine.tab(tab).unwrap().store.node(box_node).unwrap().resolved_styles;
     assert!(stmts.iter().any(|s| s.contains("brandTint(1)")), "stmts={stmts:?}");
     assert!(!stmts.iter().any(|s| s.contains("opacity(0.1)")), "unsupported @supports leaked");
 
@@ -359,7 +359,7 @@ fn cat6_vss_1_0_cascade_supports_probe_lifo_and_vss_section_11() {
     let mut light = FyreClientProfile::macos_quartz();
     light.color_scheme = FyreColorScheme::Light;
     engine.set_client_profile(light);
-    let stmts_light = &engine.tab(tab).unwrap().store.node(box_node).unwrap().resolved_style_statements;
+    let stmts_light = &engine.tab(tab).unwrap().store.node(box_node).unwrap().resolved_styles;
     assert!(stmts_light.iter().any(|s| s.contains("#0284c7")), "expected light var(--accent), got {stmts_light:?}");
 
     // VSS §11 cross-statement partitioning (generic padding + separate bold statement on Text succeeds with 0 warnings)
@@ -476,32 +476,32 @@ fn media_fonts_aria_and_concurrent_style_registry() {
     // 1. Font registry: WOFF2 -> FYRE-FONT-002, valid SFNT -> loaded + CSS Fonts L4 matching.
     let fonts = FyreFontRegistry::new();
     let woff2 = FyreFontFacePayload {
+        node_id: FyreNodeId(9),
         family: "BadWoff".to_owned(),
-        source_url: None,
         weight: 400,
         style: FyreFontStyle::Normal,
         display: FyreFontDisplay::Swap,
-        data: Some("d09GMgAAAAAAAAAAAAAAAA==".to_owned()), // "wOF2..."
-        file_extension: Some("woff2".to_owned()),
+        src_url: None,
+        font_bytes: Some(b"wOF2\0\0\0\0\0\0\0\0".to_vec()),
     };
-    let res_woff = fonts.register_font_face(&woff2, Some(FyreNodeId(9)));
+    let res_woff = fonts.register_font_face(&woff2, None);
     assert!(res_woff.diagnostics.iter().any(|d| d.code == diag_codes::FONT_WOFF_UNSUPPORTED));
-    assert!(matches!(res_woff.lifecycle_event, Some(FyreInputEvent::CustomEvent { ref name, .. }) if name == "error"));
+    assert!(matches!(res_woff.lifecycle_event, Some(FyreInputEvent::CustomEvent { node_id, ref name, .. }) if node_id == FyreNodeId(9) && name == "error"));
 
-    // Valid TrueType SFNT magic `\0\x01\0\0` + 8 zero bytes (base64: "AAEAAAAAAAAAAAAA").
+    // Valid TrueType SFNT magic `\0\x01\0\0` + 8 zero bytes.
     let ttf = FyreFontFacePayload {
+        node_id: FyreNodeId(10),
         family: "Inter".to_owned(),
-        source_url: None,
         weight: 700,
         style: FyreFontStyle::Italic,
         display: FyreFontDisplay::Swap,
-        data: Some("AAEAAAAAAAAAAAAA".to_owned()),
-        file_extension: Some("ttf".to_owned()),
+        src_url: None,
+        font_bytes: Some(vec![0x00, 0x01, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0]),
     };
-    let res_ttf = fonts.register_font_face(&ttf, Some(FyreNodeId(10)));
+    let res_ttf = fonts.register_font_face(&ttf, None);
     assert!(res_ttf.loaded_bytes.is_some());
     assert!(res_ttf.diagnostics.is_empty());
-    assert!(matches!(res_ttf.lifecycle_event, Some(FyreInputEvent::CustomEvent { ref name, .. }) if name == "load"));
+    assert!(matches!(res_ttf.lifecycle_event, Some(FyreInputEvent::CustomEvent { node_id, ref name, .. }) if node_id == FyreNodeId(10) && name == "load"));
     let matched = fonts.match_font("inter", 600, FyreFontStyle::Oblique).expect("CSS L4 match");
     assert_eq!(matched.weight, 700);
 
@@ -606,7 +606,7 @@ fn interactive_text_editor_multi_keystroke_preserves_cursor_and_skips_non_edits(
     assert_eq!(edit_event_count.load(Ordering::Relaxed), 5);
 
     // Cursor moves and selections MUST NOT emit EditControl or bump node revision!
-    let rev_before_moves = engine.tab(tab).unwrap().store.node(ed_id).unwrap().revision;
+    let rev_before_moves = engine.tab(tab).unwrap().store.node_revision(ed_id);
     let _ = engine.handle_message(FyreMessage::TextEditorAction(
         ed_id,
         text_editor::Action::Move(text_editor::Motion::Left),
@@ -624,10 +624,7 @@ fn interactive_text_editor_multi_keystroke_preserves_cursor_and_skips_non_edits(
         5,
         "cursor moves/selections must not emit EditControl"
     );
-    assert_eq!(
-        engine.tab(tab).unwrap().store.node(ed_id).unwrap().revision,
-        rev_before_moves
-    );
+    assert_eq!(engine.tab(tab).unwrap().store.node_revision(ed_id), rev_before_moves);
 
     // Move to end, then left once (column 4, before 'o'), and insert '!' -> "hell!o".
     let _ = engine.handle_message(FyreMessage::TextEditorAction(
@@ -665,6 +662,7 @@ fn interactive_text_editor_multi_keystroke_preserves_cursor_and_skips_non_edits(
         vec![RenderOp::SetControlState {
             node_id: ed_id,
             state: FyreControlState::text("server-reset"),
+            acknowledged_edit_revision: 0,
         }],
     );
     engine.poll_host_events();
@@ -728,7 +726,7 @@ fn interactive_combobox_slider_tabview_disclosure_and_all_wired_modifiers() {
     let mut engine = FyreEngine::with_local_mock(FyreClientProfile::cosmic_wayland());
     engine.host_mut().register_static_route(
         "/controls",
-        r#"<!doctype iced+vml><vml><body><Column style=".min_width(240).min_height(120).searchable($query)" query="init">
+        r#"<!doctype iced+vml><vml><body><Column style=".min_width(240).min_height(120).searchable(attr(searchText, ''))" searchText="init">
             <Text style=".font_weight(semibold).underline().strikethrough().opacity(0.75)">Styled Copy</Text>
             <ComboBox id="cb" options="Alpha,Beta,Gamma" selection="Alpha" />
             <Slider id="sl" value="25" in="0...100" step="5" />
@@ -738,7 +736,7 @@ fn interactive_combobox_slider_tabview_disclosure_and_all_wired_modifiers() {
                 <Tab value="second" label="Second"><Text>Tab 2</Text></Tab>
             </TabView>
             <Image src="https://fyre.dev/demo.rgba" style=".content_fit(cover).resizable(true)" />
-            <Container style=".sheet($showSheet, :sheetContent).full_screen_cover($showCover, :coverContent)" showSheet="true" showCover="false">
+            <Container style=".sheet(attr(sheetOpen, false), :sheetContent).full_screen_cover(attr(coverOpen, false), :coverContent)" sheetOpen="true" coverOpen="false">
                 <Text>Base</Text>
                 <Text template="sheetContent">Sheet Slot</Text>
                 <Text template="coverContent">Cover Slot</Text>
@@ -749,7 +747,7 @@ fn interactive_combobox_slider_tabview_disclosure_and_all_wired_modifiers() {
     engine.start().unwrap();
     let tab = engine.open_tab(Some("/controls"));
 
-    // Verify every previously dead modifier is honestly supported in @supports probe.
+    // Verify every one-way modifier is honestly supported in @supports probe, and legacy `$` syntax is rejected.
     let sreg = engine.registry().style_registry();
     for probe in [
         "min_width(120)",
@@ -758,15 +756,17 @@ fn interactive_combobox_slider_tabview_disclosure_and_all_wired_modifiers() {
         "strikethrough()",
         "content_fit(cover)",
         "resizable(true)",
-        "sheet($open, :body)",
-        "full_screen_cover($open, :cover)",
-        "searchable($query)",
+        "sheet(true, :body)",
+        "full_screen_cover(false, :cover)",
+        "searchable(\"hello\")",
         "font_weight(semibold)",
         "font_weight(300)",
         "opacity(0.6)",
     ] {
         assert!(sreg.supports_probe(probe), "expected supports_probe('{probe}') == true");
     }
+    assert!(!sreg.supports_probe("sheet($open, :body)"));
+    assert!(!sreg.supports_probe("searchable($q)"));
     assert!(!sreg.supports_probe("font_weight(ultra_fake_9999)"));
     assert!(!sreg.supports_probe("content_fit(bogus_mode)"));
 
@@ -825,12 +825,14 @@ fn real_head_vml_lifecycle_template_rendering_and_live_render_diagnostics() {
         "/lc",
         r#"<!doctype iced+vml><vml>
             <head>
-                <Column template="error" presentation="replace" style=".padding(20)">
-                    <Heading level="2">Custom Tier-1 Error Screen</Heading>
-                    <Text context="errorMessage">Default error</Text>
-                    <Text context="statusCode">500</Text>
-                    <Button action="back">Return</Button>
-                </Column>
+                <template name="error" presentation="replace">
+                    <Column style=".padding(20)">
+                        <Heading level="2">Custom Tier-1 Error Screen</Heading>
+                        <Text context="errorMessage">Default error</Text>
+                        <Text context="statusCode">500</Text>
+                        <Button action="back">Return</Button>
+                    </Column>
+                </template>
             </head>
             <body><Column><Text>Healthy Body</Text></Column></body>
         </vml>"#,
@@ -934,11 +936,27 @@ fn devtools_mcp_returns_real_tree_geometry_diagnostics_and_reads_large_bodies() 
         })
         .expect("start devtools");
     let port = engine.devtools_mcp_port().expect("ephemeral MCP port bound");
+    let token = engine.devtools_bearer_token().expect("256-bit Bearer token").to_owned();
+
+    // Missing Bearer token MUST return HTTP 401 Unauthorized.
+    {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect MCP");
+        let body = r#"{"jsonrpc":"2.0","method":"fyre.getTree","params":{}}"#;
+        let req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream.write_all(req.as_bytes()).expect("write unauth request");
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).expect("read unauth response");
+        assert!(resp.starts_with("HTTP/1.1 401"), "expected 401 without Bearer token, got: {resp}");
+    }
 
     let send_rpc = |body: &str| -> String {
         let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect MCP");
         let req = format!(
-            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             body.len(),
             body
         );

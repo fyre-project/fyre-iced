@@ -1,4 +1,4 @@
-//! VML 2.0 (`text/iced+vml`) and VSS 1.0 (`text/iced+vss` + `text/vss`) fixtures for all 16
+//! VML 2.1 (`text/iced+vml`) and VSS 1.1 (`text/iced+vss` + `text/vss`) fixtures for all 16
 //! canonical Fyre Iced showcase screens.
 
 use fyre_bridge::FyreClientProfile;
@@ -206,10 +206,10 @@ fn vml_counter(count: i64, crane_version: &str) -> String {
 fn vml_desktop_native(profile: &FyreClientProfile) -> String {
     let accept = escape_xml(&profile.accept_header());
     let target = profile.target.as_str();
-    let compositor = profile.compositor.as_str();
-    let theme = escape_xml(&profile.theme);
+    let compositor = profile.compositor.map_or("unknown", |c| c.as_str());
+    let theme = escape_xml(profile.theme.as_deref().unwrap_or("default"));
     let scheme = profile.color_scheme.as_str();
-    let tiling = profile.tiling;
+    let tiling = profile.tiling.unwrap_or(false);
     let layout_hint = if tiling {
         "COSMIC Auto-Tiling Active — compact split panes with crisp borders"
     } else {
@@ -268,10 +268,10 @@ fn vml_vss() -> String {
     </style>
 "##;
     wrap_doc(
-        "View Style Sheets (VSS 1.0)",
+        "View Style Sheets (VSS 1.1)",
         inline_vss,
         r##"    <Column class="screen">
-      <Heading level="1">View Style Sheets (VSS 1.0)</Heading>
+      <Heading level="1">View Style Sheets (VSS 1.1)</Heading>
       <Text class="muted">External text/iced+vss + @import text/vss + inline &lt;style&gt; resolved by crane-mock VSS Core.</Text>
       <Column class="vss-card elevated">
         <Text class="vss-card-title">Cascade Layers, Nesting (&amp;), var(), and @supports (shadow(12))</Text>
@@ -366,8 +366,8 @@ fn vml_forms() -> String {
         "Forms & Controls",
         "",
         r#"    <Column class="screen">
-      <Heading level="1">Forms &amp; Bidirectional Controls</Heading>
-      <Text class="muted">All form controls sync live through InputEvent::EditControl and RenderOp::SetControlState.</Text>
+      <Heading level="1">Forms &amp; Unidirectional Controls</Heading>
+      <Text class="muted">All form controls flow strictly upward via InputEvent::EditControl and render authoritative RenderOp::SetControlState diffs.</Text>
       <Form spacing="12">
         <Card title="Text Inputs">
           <TextInput id="form-name" value="COSMIC Explorer" placeholder="Display name" />
@@ -653,23 +653,27 @@ fn vml_navigation_modal(title: &str) -> String {
 }
 
 fn vml_lifecycle() -> String {
-    let head_templates = r#"    <Column template="disconnected" presentation="overlay" style=".padding(20).spacing(10)">
-      <Heading level="2">Offline Mode (Tier-1 &lt;head&gt; Template)</Heading>
-      <Text context="errorMessage">Connection offline — cached PWA routes remain accessible.</Text>
-      <Row style=".spacing(8)">
-        <Button action="retry">Retry</Button>
-        <Button action="back">Back</Button>
-      </Row>
-    </Column>
-    <Column template="error" presentation="replace" style=".padding(20).spacing(10)">
-      <Heading level="2">Server Error (Tier-1 Replace Template)</Heading>
-      <Text context="errorMessage">Upstream returned an error.</Text>
-      <Text context="statusCode">503</Text>
-      <Row style=".spacing(8)">
-        <Button action="retry">Retry</Button>
-        <Button action="back">Back</Button>
-      </Row>
-    </Column>
+    let head_templates = r#"    <template name="disconnected" presentation="overlay">
+      <Column style=".padding(20).spacing(10)">
+        <Heading level="2">Offline Mode (Tier-1 &lt;head&gt; Template)</Heading>
+        <Text context="errorMessage">Connection offline — cached PWA routes remain accessible.</Text>
+        <Row style=".spacing(8)">
+          <Button action="retry">Retry</Button>
+          <Button action="back">Back</Button>
+        </Row>
+      </Column>
+    </template>
+    <template name="error" presentation="replace">
+      <Column style=".padding(20).spacing(10)">
+        <Heading level="2">Server Error (Tier-1 Replace Template)</Heading>
+        <Text context="errorMessage">Upstream returned an error.</Text>
+        <Text context="statusCode">503</Text>
+        <Row style=".spacing(8)">
+          <Button action="retry">Retry</Button>
+          <Button action="back">Back</Button>
+        </Row>
+      </Column>
+    </template>
 "#;
     wrap_doc(
         "Lifecycle Templates & Offline",

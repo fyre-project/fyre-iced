@@ -1,13 +1,18 @@
 //! Pure composable Iced `Element<'a, FyreMessage>` tree renderer backed by `FyreNodeStore`
-//! (or immutable `FyreNodeSnapshot`), composing genuine `iced::widget::*` widgets and measuring
-//! live screen-space bounds into `GeometrySnapshot` via a custom [`GeometryProbe`] widget.
+//! (or immutable `FyreNodeSnapshot`), composing genuine `iced::widget::*` widgets with:
+//! - Strictly iterative tree traversal (safe at 2,000+ depth with zero premature truncation)
+//! - Viewport row windowing (virtualization) for `<List>`, `<LazyVStack>`, and `<Table>`
+//! - Complete 14-attribute WAI-ARIA metadata & live [`FyreAccessibilityTree`] synthesis
+//! - Strictly unidirectional modifier & control events (zero client-side DOM writebacks)
+//! - Live screen-space bounds via [`GeometryProbe`] into `GeometrySnapshot`
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use fyre_bridge::{
     FyreControlState, FyreDiagnostic, FyreNodeId, FyreNodeKind, FyreRect, FyreScrollMetrics,
-    GeometrySnapshot, diag_codes,
+    GeometrySnapshot, UrlContext, diag_codes, write_json_string,
 };
 use iced::advanced::layout;
 use iced::advanced::renderer as adv_renderer;
@@ -27,16 +32,121 @@ use iced::{
 use crate::media::{AsyncImagePhase, FyreImageLoader, intern_font_family};
 use crate::message::{FyreLifecycleContext, FyreMessage};
 use crate::registry::{CustomViewContext, FyreElementRegistry};
-use crate::safe_attrs::{FyreAriaMetadata, SafeAttributes};
-use crate::store::{FyreNode, FyreNodeSnapshot, FyreNodeStore};
+use crate::safe_attrs::{
+    FyreAccessibilityNode, FyreAccessibilityTree, FyreAriaMetadata, SafeAttributes,
+};
+use crate::store::{FyreNode, FyreNodeExt, FyreNodeSnapshot, FyreNodeStore};
 use crate::style::IcedComputedStyle;
 
 /// Maximum `<TableColumn>` children supported before emitting `FYRE-VIEW-002` (`SPEC.md` §5.4).
 pub const MAX_TABLE_COLUMNS: usize = 10;
+/// Item count threshold above which `<List>`, `<LazyVStack>`, and `<Table>` enable viewport windowing.
+pub const VIRTUALIZATION_THRESHOLD: usize = 64;
+/// Default overscan row count rendered above and below the visible scroll viewport.
+pub const DEFAULT_VIRTUAL_OVERSCAN: usize = 6;
+/// Maximum nested Iced `Widget` wrapper depth before pure wrapper nodes collapse transparently
+/// so Iced's recursive layout/draw/Drop never overflows small thread stacks on 2,000-deep trees.
+const MAX_ICED_WIDGET_NESTING: usize = 64;
+
+/// Computed viewport row window for a virtualized `<List>`, `<LazyVStack>`, or `<Table>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VirtualWindow {
+    pub total_items: usize,
+    pub start_index: usize,
+    pub end_index: usize,
+    pub rendered_items: usize,
+    pub top_spacer_px: u32,
+    pub bottom_spacer_px: u32,
+}
+
+/// Computes the visible row range `[start_index, end_index)` plus top/bottom spacer heights
+/// for a virtualized vertical container (`<List>`, `<LazyVStack>`, `<Table>`).
+#[must_use]
+pub fn compute_virtual_window(
+    total_items: usize,
+    scroll_offset_y: f64,
+    viewport_height: f64,
+    estimated_item_height: f32,
+    overscan: usize,
+) -> VirtualWindow {
+    if total_items == 0 {
+        return VirtualWindow {
+            total_items: 0,
+            start_index: 0,
+            end_index: 0,
+            rendered_items: 0,
+            top_spacer_px: 0,
+            bottom_spacer_px: 0,
+        };
+    }
+    if total_items <= VIRTUALIZATION_THRESHOLD {
+        return VirtualWindow {
+            total_items,
+            start_index: 0,
+            end_index: total_items,
+            rendered_items: total_items,
+            top_spacer_px: 0,
+            bottom_spacer_px: 0,
+        };
+    }
+    let item_h = if estimated_item_height.is_finite() && estimated_item_height >= 16.0 {
+        f64::from(estimated_item_height)
+    } else {
+        40.0
+    };
+    let vp_h = if viewport_height.is_finite() && viewport_height > 0.0 {
+        viewport_height
+    } else {
+        600.0
+    };
+    let off_y = if scroll_offset_y.is_finite() && scroll_offset_y > 0.0 {
+        scroll_offset_y
+    } else {
+        0.0
+    };
+
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let first_visible = (off_y / item_h).floor().max(0.0) as usize;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let visible_count = (vp_h / item_h).ceil().max(1.0) as usize;
+
+    let start_index = first_visible.saturating_sub(overscan).min(total_items);
+    let end_index = first_visible
+        .saturating_add(visible_count)
+        .saturating_add(overscan)
+        .min(total_items);
+    let rendered_items = end_index.saturating_sub(start_index);
+
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_precision_loss)]
+    let top_spacer_px =
+        ((start_index as f64) * item_h).round().clamp(0.0, f64::from(u32::MAX)) as u32;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_precision_loss)]
+    let bottom_spacer_px = ((total_items.saturating_sub(end_index) as f64) * item_h)
+        .round()
+        .clamp(0.0, f64::from(u32::MAX)) as u32;
+
+    VirtualWindow {
+        total_items,
+        start_index,
+        end_index,
+        rendered_items,
+        top_spacer_px,
+        bottom_spacer_px,
+    }
+}
+
+/// Complete output of a [`render_tree_detailed`] pass: Iced element, structured diagnostics,
+/// live 14-attribute [`FyreAccessibilityTree`], and viewport virtualization stats.
+pub struct RenderOutput<'a> {
+    pub element: Element<'a, FyreMessage>,
+    pub diagnostics: Vec<FyreDiagnostic>,
+    pub accessibility: FyreAccessibilityTree,
+    pub virtual_windows: HashMap<FyreNodeId, VirtualWindow>,
+}
 
 /// Stateful backing caches for Iced widgets requiring `'a` borrowed state across frames
 /// (`text_editor::Content`, `combo_box::State<String>`, `pane_grid::State<usize>`, `markdown::Item`,
-/// cached `svg::Handle`, and `canvas::Cache`).
+/// cached `svg::Handle`, `canvas::Cache`, and live scroll metrics for row virtualization).
 #[derive(Debug, Default)]
 pub struct FyreRenderState {
     pub text_editors: HashMap<FyreNodeId, (u64, text_editor::Content)>,
@@ -45,6 +155,7 @@ pub struct FyreRenderState {
     pub markdown_items: HashMap<FyreNodeId, (u64, Vec<markdown::Item>)>,
     pub svg_handles: HashMap<FyreNodeId, (u64, svg::Handle)>,
     pub canvas_caches: HashMap<FyreNodeId, (u64, canvas::Cache)>,
+    pub scroll_metrics: HashMap<FyreNodeId, FyreScrollMetrics>,
     animated_canvas_ids: Vec<FyreNodeId>,
     pub has_active_animations: bool,
     pub animation_tick: u64,
@@ -69,15 +180,11 @@ impl FyreRenderState {
             let Some(node) = store.node(id) else {
                 continue;
             };
+            let node_rev = store.node_revision(id);
             active_ids.push(id);
-            match node.tag_name.as_str() {
+            match node.tag.as_str() {
                 "TextEditor" => {
-                    let val = node
-                        .control_state
-                        .as_ref()
-                        .and_then(FyreControlState::as_text)
-                        .or_else(|| node.attr("value"))
-                        .unwrap_or("");
+                    let val = store.display_text_for(id);
                     match self.text_editors.get_mut(&id) {
                         Some((rev, content)) => {
                             // Never recreate Content on revision echo — only when external text
@@ -85,11 +192,11 @@ impl FyreRenderState {
                             if content.text() != val {
                                 *content = text_editor::Content::with_text(val);
                             }
-                            *rev = node.revision;
+                            *rev = node_rev;
                         }
                         None => {
                             self.text_editors
-                                .insert(id, (node.revision, text_editor::Content::with_text(val)));
+                                .insert(id, (node_rev, text_editor::Content::with_text(val)));
                         }
                     }
                 }
@@ -110,8 +217,7 @@ impl FyreRenderState {
                         .filter(|&&cid| {
                             store.node(cid).is_some_and(|c| {
                                 c.attr("template").is_none()
-                                    && !(c.kind == FyreNodeKind::Text
-                                        && c.text_value.trim().is_empty())
+                                    && !(c.kind == FyreNodeKind::Text && c.text.trim().is_empty())
                             })
                         })
                         .count()
@@ -135,21 +241,21 @@ impl FyreRenderState {
                     let needs_sync = self
                         .markdown_items
                         .get(&id)
-                        .is_none_or(|(rev, _)| *rev != node.revision);
+                        .is_none_or(|(rev, _)| *rev != node_rev);
                     if needs_sync {
                         let src = node
                             .attr("source")
                             .map(str::to_owned)
                             .unwrap_or_else(|| store.text_content(id));
                         let items: Vec<markdown::Item> = markdown::parse(&src).collect();
-                        self.markdown_items.insert(id, (node.revision, items));
+                        self.markdown_items.insert(id, (node_rev, items));
                     }
                 }
                 "Svg" => {
                     let needs_sync = self
                         .svg_handles
                         .get(&id)
-                        .is_none_or(|(rev, _)| *rev != node.revision);
+                        .is_none_or(|(rev, _)| *rev != node_rev);
                     if needs_sync {
                         let svg_bytes: Option<Vec<u8>> = node
                             .attr("data")
@@ -163,7 +269,7 @@ impl FyreRenderState {
                             });
                         if let Some(bytes) = svg_bytes {
                             self.svg_handles
-                                .insert(id, (node.revision, svg::Handle::from_memory(bytes)));
+                                .insert(id, (node_rev, svg::Handle::from_memory(bytes)));
                         } else {
                             self.svg_handles.remove(&id);
                         }
@@ -171,20 +277,20 @@ impl FyreRenderState {
                 }
                 "Canvas" | "Rectangle" | "RoundedRectangle" | "Circle" | "Capsule" => {
                     let is_animated_chart =
-                        node.tag_name == "Canvas" && node.attr("mode") == Some("chart");
+                        node.tag == "Canvas" && node.attr("mode") == Some("chart");
                     if is_animated_chart {
                         self.has_active_animations = true;
                         self.animated_canvas_ids.push(id);
                     }
                     match self.canvas_caches.get_mut(&id) {
                         Some((rev, cache)) => {
-                            if *rev != node.revision {
+                            if *rev != node_rev {
                                 cache.clear();
-                                *rev = node.revision;
+                                *rev = node_rev;
                             }
                         }
                         None => {
-                            self.canvas_caches.insert(id, (node.revision, canvas::Cache::new()));
+                            self.canvas_caches.insert(id, (node_rev, canvas::Cache::new()));
                         }
                     }
                 }
@@ -205,6 +311,7 @@ impl FyreRenderState {
         self.markdown_items.retain(|id, _| active_ids.contains(id));
         self.svg_handles.retain(|id, _| active_ids.contains(id));
         self.canvas_caches.retain(|id, _| active_ids.contains(id));
+        self.scroll_metrics.retain(|id, _| active_ids.contains(id));
     }
 
     /// Advances smooth 30 FPS animation state when `reduced_motion == false`.
@@ -251,13 +358,18 @@ pub fn is_radio_selected(node: &FyreNode) -> bool {
     match node.control_state.as_ref() {
         Some(FyreControlState::Checked(b)) => *b,
         Some(FyreControlState::Selection(items)) => {
-            // Only accept Selection when non-empty and not contradicting an explicit `selected` attr
-            // that points to a different value.
-            if let Some(sel_attr) = node.attr("selected")
-                && items.len() == 1
-                && items[0] == value
-                && sel_attr != value
-            {
+            if node.attr("checked").is_some() {
+                return SafeAttributes::presence_bool(&node.attributes, "checked");
+            }
+            if let Some(sel_attr) = node.attr("selected") {
+                return sel_attr == value || sel_attr.eq_ignore_ascii_case("true");
+            }
+            if node.attr("selection").is_some() {
+                return items.iter().any(|s| s == value);
+            }
+            // Without an explicit `checked`, `selected`, or `selection` attribute, crane-mock's
+            // `value`-fallback puts `[value]` into Selection for every radio button in the group.
+            if items.len() == 1 && items[0] == value {
                 return false;
             }
             items.iter().any(|s| s == value)
@@ -274,7 +386,7 @@ pub fn is_radio_selected(node: &FyreNode) -> bool {
     }
 }
 
-/// Deterministic widget [`iced::widget::Id`] for bidirectional focus & programmatic scroll.
+/// Deterministic widget [`iced::widget::Id`] for focus & programmatic scroll.
 #[must_use]
 pub fn widget_id_for_node(node_id: FyreNodeId) -> iced::widget::Id {
     iced::widget::Id::from(format!("fyre-node-{}", node_id.0))
@@ -286,6 +398,8 @@ pub trait NodeTreeView {
     fn node(&self, id: FyreNodeId) -> Option<&FyreNode>;
     fn text_content(&self, id: FyreNodeId) -> String;
     fn find_slot_child(&self, parent_id: FyreNodeId, slot_name: &str) -> Option<FyreNodeId>;
+    fn find_by_attr_id(&self, attr_id: &str) -> Option<FyreNodeId>;
+    fn display_text_for(&self, id: FyreNodeId) -> &str;
 }
 
 impl NodeTreeView for FyreNodeStore {
@@ -300,6 +414,12 @@ impl NodeTreeView for FyreNodeStore {
     }
     fn find_slot_child(&self, parent_id: FyreNodeId, slot_name: &str) -> Option<FyreNodeId> {
         self.find_slot_child(parent_id, slot_name)
+    }
+    fn find_by_attr_id(&self, attr_id: &str) -> Option<FyreNodeId> {
+        self.find_by_attr_id(attr_id)
+    }
+    fn display_text_for(&self, id: FyreNodeId) -> &str {
+        self.display_text_for(id)
     }
 }
 
@@ -320,9 +440,36 @@ impl NodeTreeView for FyreNodeSnapshot {
                 .is_some_and(|c| c.kind == FyreNodeKind::Element && c.attr("template") == Some(slot_name))
         })
     }
+    fn find_by_attr_id(&self, attr_id: &str) -> Option<FyreNodeId> {
+        let root = self.root_id?;
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            let Some(node) = self.node(id) else {
+                continue;
+            };
+            if node.kind == FyreNodeKind::Element && node.attr("id") == Some(attr_id) {
+                return Some(id);
+            }
+            for &cid in node.child_ids.iter().rev() {
+                stack.push(cid);
+            }
+        }
+        None
+    }
+    fn display_text_for(&self, id: FyreNodeId) -> &str {
+        self.node(id)
+            .and_then(|n| {
+                n.control_state
+                    .as_ref()
+                    .and_then(FyreControlState::as_text)
+                    .or_else(|| n.attr("value"))
+            })
+            .unwrap_or("")
+    }
 }
 
-/// Rendering context bundling registries, image loader, geometry snapshot, and diagnostics collector.
+/// Rendering context bundling registries, image loader, geometry snapshot, accessibility tree,
+/// virtualization metrics, and diagnostics collector.
 pub struct RenderEnv<'a, T: NodeTreeView> {
     pub tree: &'a T,
     pub registry: &'a FyreElementRegistry,
@@ -333,6 +480,8 @@ pub struct RenderEnv<'a, T: NodeTreeView> {
     pub is_lifecycle_template: bool,
     pub lifecycle_context: Option<&'a FyreLifecycleContext>,
     pub diagnostics: Mutex<Vec<FyreDiagnostic>>,
+    pub accessibility: Mutex<FyreAccessibilityTree>,
+    pub virtual_windows: Mutex<HashMap<FyreNodeId, VirtualWindow>>,
     pub z_counter: Mutex<i64>,
 }
 
@@ -351,6 +500,24 @@ impl<'a, T: NodeTreeView> RenderEnv<'a, T> {
         }
     }
 
+    fn record_virtual_window(&self, node_id: FyreNodeId, window: VirtualWindow) {
+        if let Ok(mut map) = self.virtual_windows.lock() {
+            map.insert(node_id, window);
+        }
+    }
+
+    fn record_aria_node(&self, entry: FyreAccessibilityNode) {
+        if let Ok(mut tree) = self.accessibility.lock() {
+            tree.record(entry);
+        }
+    }
+
+    fn record_aria_hidden(&self, node_id: FyreNodeId) {
+        if let Ok(mut tree) = self.accessibility.lock() {
+            tree.record_hidden(node_id);
+        }
+    }
+
     fn next_z(&self) -> i64 {
         if let Ok(mut z) = self.z_counter.lock() {
             *z += 1;
@@ -360,8 +527,11 @@ impl<'a, T: NodeTreeView> RenderEnv<'a, T> {
         }
     }
 
-    pub fn into_diagnostics(self) -> Vec<FyreDiagnostic> {
-        self.diagnostics.into_inner().unwrap_or_default()
+    fn scroll_metrics_for(&self, node_id: FyreNodeId) -> FyreScrollMetrics {
+        if let Some(&m) = self.state.scroll_metrics.get(&node_id) {
+            return m;
+        }
+        self.geometry.scroll_metrics(node_id).unwrap_or_default()
     }
 }
 
@@ -383,6 +553,21 @@ pub fn render_tree<'a, T: NodeTreeView>(
     geometry: Arc<GeometrySnapshot>,
     options: RenderOptions<'a>,
 ) -> (Element<'a, FyreMessage>, Vec<FyreDiagnostic>) {
+    let out = render_tree_detailed(tree, registry, state, images, geometry, options);
+    (out.element, out.diagnostics)
+}
+
+/// Renders an entire VML document tree iteratively (safe at 2,000+ depth), returning the
+/// composable Iced [`Element`], structured diagnostics, full 14-attribute
+/// [`FyreAccessibilityTree`], and viewport [`VirtualWindow`] telemetry.
+pub fn render_tree_detailed<'a, T: NodeTreeView>(
+    tree: &'a T,
+    registry: &'a FyreElementRegistry,
+    state: &'a FyreRenderState,
+    images: &'a FyreImageLoader,
+    geometry: Arc<GeometrySnapshot>,
+    options: RenderOptions<'a>,
+) -> RenderOutput<'a> {
     let env = RenderEnv {
         tree,
         registry,
@@ -393,198 +578,997 @@ pub fn render_tree<'a, T: NodeTreeView>(
         is_lifecycle_template: options.is_lifecycle_template,
         lifecycle_context: options.lifecycle_context,
         diagnostics: Mutex::new(Vec::new()),
+        accessibility: Mutex::new(FyreAccessibilityTree::new()),
+        virtual_windows: Mutex::new(HashMap::new()),
         z_counter: Mutex::new(0),
     };
     let element = match tree.root_id() {
-        Some(root_id) => render_node(&env, root_id, 0),
-        None => container(text("Empty Fyre document").size(14))
-            .padding(16)
-            .into(),
+        Some(root_id) => render_node_iterative(&env, root_id),
+        None => container(text("Empty Fyre document").size(14)).padding(16).into(),
     };
-    (element, env.into_diagnostics())
-}
-
-const MAX_RENDER_RECURSION_GUARD: usize = 512;
-
-fn render_node<'a, T: NodeTreeView>(
-    env: &RenderEnv<'a, T>,
-    node_id: FyreNodeId,
-    depth: usize,
-) -> Element<'a, FyreMessage> {
-    if depth >= MAX_RENDER_RECURSION_GUARD {
-        env.push_diag(
-            FyreDiagnostic::warning(
-                diag_codes::VIEW_CONSTRAINT,
-                format!("Render depth reached safe guard ({MAX_RENDER_RECURSION_GUARD})"),
-            )
-            .with_node(node_id),
-        );
-        return space().into();
-    }
-    let Some(node) = env.tree.node(node_id) else {
-        return space().into();
-    };
-
-    match node.kind {
-        FyreNodeKind::Text => {
-            let trimmed = node.text_value.trim();
-            if trimmed.is_empty() {
-                space().into()
-            } else {
-                text(trimmed.to_owned()).size(14).into()
-            }
-        }
-        FyreNodeKind::Fragment => {
-            let kids = render_visible_children(env, node, depth + 1);
-            column(kids).spacing(8).width(Length::Fill).into()
-        }
-        FyreNodeKind::Element => render_element_node(env, node, depth),
+    RenderOutput {
+        element,
+        diagnostics: env.diagnostics.into_inner().unwrap_or_default(),
+        accessibility: env.accessibility.into_inner().unwrap_or_default(),
+        virtual_windows: env.virtual_windows.into_inner().unwrap_or_default(),
     }
 }
 
-fn render_visible_children<'a, T: NodeTreeView>(
-    env: &RenderEnv<'a, T>,
-    node: &'a FyreNode,
-    depth: usize,
-) -> Vec<Element<'a, FyreMessage>> {
+// ============================================================================
+// Strictly Iterative Post-Order Render Machine (2,000+ Depth Safe!)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ModifierSlotFlags {
+    has_overlay: bool,
+    has_sheet: bool,
+    has_cover: bool,
+}
+
+enum BuiltinPlan {
+    Leaf,
+    VisibleChildren { count: usize },
+    VirtualizedChildren { window: VirtualWindow, item_count: usize },
+    KeyedChildren { ids: Vec<FyreNodeId> },
+    CardSlots { has_header: bool, body_count: usize, has_footer: bool },
+    SplitView { has_sidebar: bool, has_detail: bool, fallback_count: usize },
+    TabView { tab_entries: Vec<(String, String)>, active_key: String, active_child_count: usize },
+    AsyncImage { phase: AsyncImagePhase, has_slot: bool },
+    ContentUnavailable { has_actions: bool },
+    PaneGrid { pane_titles: Vec<String>, child_count: usize },
+}
+
+enum RenderTask<'a> {
+    Enter {
+        node_id: FyreNodeId,
+        depth: usize,
+        aria_hidden_ancestor: bool,
+    },
+    FinishFragment {
+        child_count: usize,
+        depth: usize,
+    },
+    FinishEnvelope {
+        node: &'a FyreNode,
+        computed: IcedComputedStyle,
+        child_count: usize,
+        slots: ModifierSlotFlags,
+        depth: usize,
+    },
+    FinishUnregistered {
+        child_count: usize,
+        depth: usize,
+    },
+    FinishCustom {
+        node: &'a FyreNode,
+        computed: IcedComputedStyle,
+        aria: FyreAriaMetadata,
+        child_count: usize,
+        slots: ModifierSlotFlags,
+        depth: usize,
+        aria_hidden_effective: bool,
+    },
+    FinishBuiltin {
+        node: &'a FyreNode,
+        computed: IcedComputedStyle,
+        aria: FyreAriaMetadata,
+        plan: BuiltinPlan,
+        slots: ModifierSlotFlags,
+        depth: usize,
+        aria_hidden_effective: bool,
+    },
+}
+
+fn collect_visible_child_ids<T: NodeTreeView>(tree: &T, node: &FyreNode) -> Vec<FyreNodeId> {
     let mut out = Vec::new();
     for &cid in &node.child_ids {
-        let Some(child) = env.tree.node(cid) else {
+        let Some(child) = tree.node(cid) else {
             continue;
         };
         if child.kind == FyreNodeKind::Element && child.attr("template").is_some() {
-            // Named template slots are rendered explicitly by their parent view/modifier.
             continue;
         }
-        if child.kind == FyreNodeKind::Text && child.text_value.trim().is_empty() {
+        if child.kind == FyreNodeKind::Text && child.text.trim().is_empty() {
             continue;
         }
-        out.push(render_node(env, cid, depth));
+        out.push(cid);
     }
     out
 }
 
-fn render_element_node<'a, T: NodeTreeView>(
+fn push_modifier_slots<'a, T: NodeTreeView>(
     env: &RenderEnv<'a, T>,
     node: &'a FyreNode,
+    computed: &IcedComputedStyle,
     depth: usize,
-) -> Element<'a, FyreMessage> {
-    let tag = node.tag_name.as_str();
+    aria_hidden: bool,
+    slot_ids_out: &mut Vec<FyreNodeId>,
+) -> ModifierSlotFlags {
+    let mut flags = ModifierSlotFlags::default();
 
-    // Lowercase document envelope wrapper `<body>` renders its children transparently.
-    if tag == "body" || tag == "vml" || tag == "Group" {
-        let mut style_diags = Vec::new();
-        let computed = env.registry.style_registry().resolve_node_style(
-            tag,
-            node.id,
-            &node.attributes,
-            &node.resolved_style_statements,
-            &mut style_diags,
-        );
-        env.push_diags(style_diags);
-        let kids = render_visible_children(env, node, depth + 1);
-        let spacing = computed.spacing.unwrap_or(10.0);
-        let el: Element<'a, FyreMessage> = column(kids).spacing(spacing).width(Length::Fill).into();
-        return wrap_with_style_and_probe(
-            env,
-            node,
-            &computed,
-            ConsumedBoxStyle::default(),
-            el,
-            None,
-            depth,
-        );
-    }
-
-    // 1. Exact case-sensitive tag lookup (`FYRE-TAG-001` & `FYRE-TAG-002`).
-    let Some(spec) = env.registry.lookup(tag) else {
-        if let Some(canonical) = env.registry.suggest(tag) {
-            env.push_diag(
-                FyreDiagnostic::warning(
-                    diag_codes::TAG_CASING,
-                    format!("Unregistered tag <{tag}>; tags are exact-case PascalCase"),
-                )
-                .with_node(node.id)
-                .with_node_summary(format!("<{tag}#{}>", node.id.0))
-                .with_hint(format!("Did you mean <{canonical}>?")),
-            );
+    if let Some(ref slot_name) = computed.overlay_slot {
+        if let Some(slot_id) = env.tree.find_slot_child(node.id, slot_name) {
+            flags.has_overlay = true;
+            slot_ids_out.push(slot_id);
         } else {
             env.push_diag(
                 FyreDiagnostic::warning(
-                    diag_codes::TAG_UNKNOWN,
-                    format!("Unregistered VML element <{tag}>; rendering children transparently"),
+                    diag_codes::TAG_CONTEXT,
+                    format!(
+                        "Modifier overlay(:{slot_name}) referenced missing template=\"{slot_name}\" child on <{}>",
+                        node.tag
+                    ),
                 )
-                .with_node(node.id)
-                .with_node_summary(format!("<{tag}#{}>", node.id.0)),
+                .with_node(node.id),
             );
         }
-        let kids = render_visible_children(env, node, depth + 1);
-        return column(kids).spacing(6).into();
-    };
-
-    // 2. Resolve native Iced modifiers & VSS §11 context partitioning.
-    let mut diags = Vec::new();
-    let computed = env.registry.style_registry().resolve_node_style(
-        tag,
-        node.id,
-        &node.attributes,
-        &node.resolved_style_statements,
-        &mut diags,
-    );
-
-    // 3. Parse WAI-ARIA 13-attribute metadata (also sanitizes numeric ARIA values).
-    let aria = FyreAriaMetadata::from_attributes(
-        &node.attributes,
-        Some(spec.default_aria_role.as_str()),
-        node.id,
-        &mut diags,
-    );
-    env.push_diags(diags);
-
-    if computed.hidden || SafeAttributes::presence_bool(&node.attributes, "hidden") {
-        return space().into();
     }
 
-    // 4. Custom or throwing custom view builder (`FYRE-VIEW-001` fault isolation).
-    if env.registry.is_custom_view(tag) {
-        let kids = render_visible_children(env, node, depth + 1);
-        let text_content = env.tree.text_content(node.id);
-        let ctx = CustomViewContext {
-            node,
-            style: computed.clone(),
-            text_content: text_content.clone(),
-            children: kids,
-            is_frozen_snapshot: env.is_frozen_snapshot,
-        };
-        if let Some(res) = env.registry.render_custom_view(tag, ctx) {
-            let inner = match res {
-                Ok(el) => el,
-                Err(fault) => {
-                    env.push_diag(fault);
-                    container(
-                        text(format!("[Isolated fault in <{tag}>]"))
-                            .size(12)
-                            .color(Color::from_rgb8(248, 113, 113)),
-                    )
-                    .padding(6)
-                    .into()
+    if let Some((presented, ref slot_opt)) = computed.sheet_presentation
+        && presented
+    {
+        let slot_name = slot_opt.as_deref().unwrap_or("sheet");
+        if let Some(slot_id) = env.tree.find_slot_child(node.id, slot_name) {
+            flags.has_sheet = true;
+            slot_ids_out.push(slot_id);
+        } else {
+            env.push_diag(
+                FyreDiagnostic::warning(
+                    diag_codes::TAG_CONTEXT,
+                    format!(
+                        "Modifier sheet(..., :{slot_name}) referenced missing template=\"{slot_name}\" child on <{}>",
+                        node.tag
+                    ),
+                )
+                .with_node(node.id),
+            );
+        }
+    }
+
+    if let Some((presented, ref slot_opt)) = computed.full_screen_cover_presentation
+        && presented
+    {
+        let slot_name = slot_opt.as_deref().unwrap_or("cover");
+        if let Some(slot_id) = env.tree.find_slot_child(node.id, slot_name) {
+            flags.has_cover = true;
+            slot_ids_out.push(slot_id);
+        } else {
+            env.push_diag(
+                FyreDiagnostic::warning(
+                    diag_codes::TAG_CONTEXT,
+                    format!(
+                        "Modifier full_screen_cover(..., :{slot_name}) referenced missing template=\"{slot_name}\" child on <{}>",
+                        node.tag
+                    ),
+                )
+                .with_node(node.id),
+            );
+        }
+    }
+
+    let _ = (depth, aria_hidden);
+    flags
+}
+
+type ModifierSlotElements<'a> = (
+    Option<Element<'a, FyreMessage>>,
+    Option<Element<'a, FyreMessage>>,
+    Option<Element<'a, FyreMessage>>,
+);
+
+fn pop_modifier_slots<'a>(
+    results: &mut Vec<Element<'a, FyreMessage>>,
+    flags: ModifierSlotFlags,
+) -> ModifierSlotElements<'a> {
+    // Popped in reverse push order: cover, sheet, overlay.
+    let cover = flags.has_cover.then(|| results.pop().unwrap_or_else(|| space().into()));
+    let sheet = flags.has_sheet.then(|| results.pop().unwrap_or_else(|| space().into()));
+    let overlay = flags.has_overlay.then(|| results.pop().unwrap_or_else(|| space().into()));
+    (overlay, sheet, cover)
+}
+
+#[allow(clippy::too_many_lines)]
+fn render_node_iterative<'a, T: NodeTreeView>(
+    env: &RenderEnv<'a, T>,
+    root_id: FyreNodeId,
+) -> Element<'a, FyreMessage> {
+    let mut work: Vec<RenderTask<'a>> = vec![RenderTask::Enter {
+        node_id: root_id,
+        depth: 0,
+        aria_hidden_ancestor: false,
+    }];
+    let mut results: Vec<Element<'a, FyreMessage>> = Vec::new();
+
+    while let Some(task) = work.pop() {
+        match task {
+            RenderTask::Enter { node_id, depth, aria_hidden_ancestor } => {
+                let Some(node) = env.tree.node(node_id) else {
+                    results.push(space().into());
+                    continue;
+                };
+
+                match node.kind {
+                    FyreNodeKind::Text => {
+                        let trimmed = node.text.trim();
+                        if trimmed.is_empty() {
+                            results.push(space().into());
+                        } else {
+                            results.push(text(trimmed.to_owned()).size(14).into());
+                        }
+                    }
+                    FyreNodeKind::Fragment => {
+                        let child_ids = collect_visible_child_ids(env.tree, node);
+                        work.push(RenderTask::FinishFragment {
+                            child_count: child_ids.len(),
+                            depth,
+                        });
+                        for cid in child_ids.into_iter().rev() {
+                            work.push(RenderTask::Enter {
+                                node_id: cid,
+                                depth: depth + 1,
+                                aria_hidden_ancestor,
+                            });
+                        }
+                    }
+                    FyreNodeKind::Element => {
+                        let tag = node.tag.as_str();
+
+                        // Document envelope wrapper (`<body>`, `<vml>`, `<Group>`).
+                        if tag == "body" || tag == "vml" || tag == "Group" {
+                            let mut style_diags = Vec::new();
+                            let computed = env.registry.style_registry().resolve_node_style(
+                                tag,
+                                node.id,
+                                &node.attributes,
+                                &node.resolved_styles,
+                                &mut style_diags,
+                            );
+                            env.push_diags(style_diags);
+                            let child_ids = collect_visible_child_ids(env.tree, node);
+                            let mut slot_ids = Vec::new();
+                            let slots = push_modifier_slots(
+                                env,
+                                node,
+                                &computed,
+                                depth,
+                                aria_hidden_ancestor,
+                                &mut slot_ids,
+                            );
+                            work.push(RenderTask::FinishEnvelope {
+                                node,
+                                computed,
+                                child_count: child_ids.len(),
+                                slots,
+                                depth,
+                            });
+                            for sid in slot_ids.into_iter().rev() {
+                                work.push(RenderTask::Enter {
+                                    node_id: sid,
+                                    depth: depth + 1,
+                                    aria_hidden_ancestor,
+                                });
+                            }
+                            for cid in child_ids.into_iter().rev() {
+                                work.push(RenderTask::Enter {
+                                    node_id: cid,
+                                    depth: depth + 1,
+                                    aria_hidden_ancestor,
+                                });
+                            }
+                            continue;
+                        }
+
+                        // 1. Exact case-sensitive tag lookup (`FYRE-TAG-001` & `FYRE-TAG-002`).
+                        let Some(spec) = env.registry.lookup(tag) else {
+                            if let Some(canonical) = env.registry.suggest(tag) {
+                                env.push_diag(
+                                    FyreDiagnostic::warning(
+                                        diag_codes::TAG_CASING,
+                                        format!(
+                                            "Unregistered tag <{tag}>; tags are exact-case PascalCase"
+                                        ),
+                                    )
+                                    .with_node(node.id)
+                                    .with_hint(format!("Did you mean <{canonical}>?")),
+                                );
+                            } else {
+                                env.push_diag(
+                                    FyreDiagnostic::warning(
+                                        diag_codes::TAG_UNKNOWN,
+                                        format!(
+                                            "Unregistered VML element <{tag}>; rendering children transparently"
+                                        ),
+                                    )
+                                    .with_node(node.id),
+                                );
+                            }
+                            let child_ids = collect_visible_child_ids(env.tree, node);
+                            work.push(RenderTask::FinishUnregistered {
+                                child_count: child_ids.len(),
+                                depth,
+                            });
+                            for cid in child_ids.into_iter().rev() {
+                                work.push(RenderTask::Enter {
+                                    node_id: cid,
+                                    depth: depth + 1,
+                                    aria_hidden_ancestor,
+                                });
+                            }
+                            continue;
+                        };
+
+                        // 2. Resolve native Iced modifiers & VSS §11 context partitioning.
+                        let mut diags = Vec::new();
+                        let computed = env.registry.style_registry().resolve_node_style(
+                            tag,
+                            node.id,
+                            &node.attributes,
+                            &node.resolved_styles,
+                            &mut diags,
+                        );
+
+                        // 3. Parse all 14 standard WAI-ARIA attributes (`role` + 13 `aria-*`).
+                        let mut aria = FyreAriaMetadata::from_attributes(
+                            &node.attributes,
+                            Some(spec.default_aria_role.as_str()),
+                            node.id,
+                            &mut diags,
+                        );
+                        // Resolve `aria-describedby` reference into `description` when absent.
+                        if aria.description.is_none()
+                            && let Some(ref_id) = node.attr("aria-describedby")
+                            && let Some(target_nid) = env.tree.find_by_attr_id(ref_id.trim())
+                        {
+                            let desc_txt = env.tree.text_content(target_nid);
+                            let trimmed = desc_txt.trim();
+                            if !trimmed.is_empty() {
+                                aria.description = Some(trimmed.to_owned());
+                            }
+                        }
+                        env.push_diags(diags);
+
+                        let aria_hidden_effective = aria_hidden_ancestor || aria.hidden;
+                        if aria_hidden_effective {
+                            env.record_aria_hidden(node.id);
+                        }
+
+                        if computed.hidden || SafeAttributes::presence_bool(&node.attributes, "hidden") {
+                            results.push(space().into());
+                            continue;
+                        }
+
+                        // 4. Custom or throwing custom view builder (`FYRE-VIEW-001` fault isolation).
+                        if env.registry.is_custom_view(tag) {
+                            let child_ids = collect_visible_child_ids(env.tree, node);
+                            let mut slot_ids = Vec::new();
+                            let slots = push_modifier_slots(
+                                env,
+                                node,
+                                &computed,
+                                depth,
+                                aria_hidden_effective,
+                                &mut slot_ids,
+                            );
+                            work.push(RenderTask::FinishCustom {
+                                node,
+                                computed,
+                                aria,
+                                child_count: child_ids.len(),
+                                slots,
+                                depth,
+                                aria_hidden_effective,
+                            });
+                            for sid in slot_ids.into_iter().rev() {
+                                work.push(RenderTask::Enter {
+                                    node_id: sid,
+                                    depth: depth + 1,
+                                    aria_hidden_ancestor: aria_hidden_effective,
+                                });
+                            }
+                            for cid in child_ids.into_iter().rev() {
+                                work.push(RenderTask::Enter {
+                                    node_id: cid,
+                                    depth: depth + 1,
+                                    aria_hidden_ancestor: aria_hidden_effective,
+                                });
+                            }
+                            continue;
+                        }
+
+                        // 5. Built-in widget planning (determining which child nodes to visit).
+                        let (plan, child_ids) =
+                            plan_builtin_children(env, node, &computed, depth);
+                        let mut slot_ids = Vec::new();
+                        let slots = push_modifier_slots(
+                            env,
+                            node,
+                            &computed,
+                            depth,
+                            aria_hidden_effective,
+                            &mut slot_ids,
+                        );
+                        work.push(RenderTask::FinishBuiltin {
+                            node,
+                            computed,
+                            aria,
+                            plan,
+                            slots,
+                            depth,
+                            aria_hidden_effective,
+                        });
+                        for sid in slot_ids.into_iter().rev() {
+                            work.push(RenderTask::Enter {
+                                node_id: sid,
+                                depth: depth + 1,
+                                aria_hidden_ancestor: aria_hidden_effective,
+                            });
+                        }
+                        for cid in child_ids.into_iter().rev() {
+                            work.push(RenderTask::Enter {
+                                node_id: cid,
+                                depth: depth + 1,
+                                aria_hidden_ancestor: aria_hidden_effective,
+                            });
+                        }
+                    }
                 }
-            };
-            return wrap_with_style_and_probe(
-                env,
+            }
+
+            RenderTask::FinishFragment { child_count, depth } => {
+                let kids = split_last(&mut results, child_count);
+                let el: Element<'a, FyreMessage> = if depth >= MAX_ICED_WIDGET_NESTING
+                    && kids.len() == 1
+                {
+                    kids.into_iter().next().expect("len == 1")
+                } else {
+                    column(kids).spacing(8).width(Length::Fill).into()
+                };
+                results.push(el);
+            }
+
+            RenderTask::FinishEnvelope { node, computed, child_count, slots, depth } => {
+                let (overlay_el, sheet_el, cover_el) = pop_modifier_slots(&mut results, slots);
+                let kids = split_last(&mut results, child_count);
+                if depth >= MAX_ICED_WIDGET_NESTING && kids.len() == 1 {
+                    results.push(kids.into_iter().next().expect("len == 1"));
+                    continue;
+                }
+                let spacing = computed.spacing.unwrap_or(10.0);
+                let el: Element<'a, FyreMessage> =
+                    column(kids).spacing(spacing).width(Length::Fill).into();
+                results.push(wrap_with_style_and_probe(
+                    env,
+                    node,
+                    &computed,
+                    None,
+                    ConsumedBoxStyle::default(),
+                    el,
+                    None,
+                    overlay_el,
+                    sheet_el,
+                    cover_el,
+                    depth,
+                ));
+            }
+
+            RenderTask::FinishUnregistered { child_count, depth } => {
+                let kids = split_last(&mut results, child_count);
+                let el: Element<'a, FyreMessage> = if depth >= MAX_ICED_WIDGET_NESTING
+                    && kids.len() == 1
+                {
+                    kids.into_iter().next().expect("len == 1")
+                } else {
+                    column(kids).spacing(6).into()
+                };
+                results.push(el);
+            }
+
+            RenderTask::FinishCustom {
                 node,
-                &computed,
-                ConsumedBoxStyle::default(),
-                inner,
-                Some(text_content),
+                computed,
+                aria,
+                child_count,
+                slots,
                 depth,
-            );
+                aria_hidden_effective,
+            } => {
+                let (overlay_el, sheet_el, cover_el) = pop_modifier_slots(&mut results, slots);
+                let kids = split_last(&mut results, child_count);
+                let text_content = env.tree.text_content(node.id);
+                let is_disabled =
+                    node.is_disabled() || computed.disabled || aria.disabled == Some(true);
+                if !aria_hidden_effective {
+                    record_accessibility_entry(
+                        env,
+                        node,
+                        &aria,
+                        is_disabled,
+                        Some(text_content.as_str()),
+                    );
+                }
+                let ctx = CustomViewContext {
+                    node,
+                    style: computed.clone(),
+                    text_content: text_content.clone(),
+                    children: kids,
+                    is_frozen_snapshot: env.is_frozen_snapshot,
+                };
+                let inner = match env.registry.render_custom_view(&node.tag, ctx) {
+                    Some(Ok(el)) => el,
+                    Some(Err(fault)) => {
+                        env.push_diag(fault);
+                        container(
+                            text(format!("[Isolated fault in <{}>]", node.tag))
+                                .size(12)
+                                .color(Color::from_rgb8(248, 113, 113)),
+                        )
+                        .padding(6)
+                        .into()
+                    }
+                    None => space().into(),
+                };
+                results.push(wrap_with_style_and_probe(
+                    env,
+                    node,
+                    &computed,
+                    Some(&aria),
+                    ConsumedBoxStyle::default(),
+                    inner,
+                    Some(text_content),
+                    overlay_el,
+                    sheet_el,
+                    cover_el,
+                    depth,
+                ));
+            }
+
+            RenderTask::FinishBuiltin {
+                node,
+                computed,
+                aria,
+                plan,
+                slots,
+                depth,
+                aria_hidden_effective,
+            } => {
+                let (overlay_el, sheet_el, cover_el) = pop_modifier_slots(&mut results, slots);
+                let is_disabled =
+                    node.is_disabled() || computed.disabled || aria.disabled == Some(true);
+
+                // Safe deep-nesting transparent collapse: prevents Iced's recursive layout/draw/Drop
+                // from overflowing thread stacks on 2,000-deep container chains without truncating
+                // any descendant or skipping any diagnostics/accessibility metadata!
+                if depth >= MAX_ICED_WIDGET_NESTING
+                    && matches!(
+                        node.tag.as_str(),
+                        "Column" | "VStack" | "Row" | "HStack" | "Stack" | "ZStack" | "Container"
+                    )
+                    && let BuiltinPlan::VisibleChildren { count: 1 } = plan
+                {
+                    if !aria_hidden_effective {
+                        record_accessibility_entry(env, node, &aria, is_disabled, None);
+                    }
+                    let single = split_last(&mut results, 1).into_iter().next().expect("len == 1");
+                    results.push(single);
+                    continue;
+                }
+
+                let (inner, rendered_text, consumed) = build_builtin_widget(
+                    env,
+                    node,
+                    &computed,
+                    &aria,
+                    plan,
+                    &mut results,
+                    is_disabled,
+                );
+                if !aria_hidden_effective {
+                    record_accessibility_entry(
+                        env,
+                        node,
+                        &aria,
+                        is_disabled,
+                        rendered_text.as_deref(),
+                    );
+                }
+                results.push(wrap_with_style_and_probe(
+                    env,
+                    node,
+                    &computed,
+                    Some(&aria),
+                    consumed,
+                    inner,
+                    rendered_text,
+                    overlay_el,
+                    sheet_el,
+                    cover_el,
+                    depth,
+                ));
+            }
         }
     }
 
-    // 5. Built-in composable Iced widget rendering (55+ exact PascalCase tags).
-    let (inner, rendered_text, consumed) = render_builtin_widget(env, node, &computed, &aria, depth);
-    wrap_with_style_and_probe(env, node, &computed, consumed, inner, rendered_text, depth)
+    results.pop().unwrap_or_else(|| space().into())
+}
+
+fn split_last<'a>(
+    results: &mut Vec<Element<'a, FyreMessage>>,
+    count: usize,
+) -> Vec<Element<'a, FyreMessage>> {
+    let split_at = results.len().saturating_sub(count);
+    results.split_off(split_at)
+}
+
+fn record_accessibility_entry<T: NodeTreeView>(
+    env: &RenderEnv<'_, T>,
+    node: &FyreNode,
+    aria: &FyreAriaMetadata,
+    is_disabled: bool,
+    rendered_text: Option<&str>,
+) {
+    let mut checked = aria.checked.clone();
+    let mut expanded = aria.expanded;
+    let mut value_now = aria.value_now;
+    let mut value_min = aria.value_min;
+    let mut value_max = aria.value_max;
+    let mut level = aria.level;
+
+    match node.tag.as_str() {
+        "Heading" | "Title" if level.is_none() => {
+            level = node
+                .attr("level")
+                .and_then(|v| v.trim().parse::<u8>().ok())
+                .map(|l| l.clamp(1, 6))
+                .or(Some(2));
+        }
+        "Checkbox" | "Toggler" | "Toggle" if checked.is_none() => {
+            let b = node
+                .control_state
+                .as_ref()
+                .and_then(FyreControlState::as_bool)
+                .unwrap_or_else(|| {
+                    SafeAttributes::explicit_bool(
+                        &node.attributes,
+                        "isOn",
+                        SafeAttributes::presence_bool(&node.attributes, "checked"),
+                    )
+                });
+            checked = Some(if b { "true" } else { "false" }.to_owned());
+        }
+        "Radio" if checked.is_none() => {
+            checked = Some(if is_radio_selected(node) { "true" } else { "false" }.to_owned());
+        }
+        "DisclosureGroup" if expanded.is_none() => {
+            expanded = Some(
+                node.control_state
+                    .as_ref()
+                    .and_then(FyreControlState::as_bool)
+                    .unwrap_or_else(|| {
+                        SafeAttributes::explicit_bool(&node.attributes, "isExpanded", false)
+                    }),
+            );
+        }
+        "Slider" | "VerticalSlider" | "Stepper" | "ProgressBar" | "ProgressView" | "Gauge" => {
+            let mut tmp_diags = Vec::new();
+            let (min_v, max_v) = SafeAttributes::closed_range(
+                &node.attributes,
+                0.0,
+                if matches!(node.tag.as_str(), "ProgressBar" | "ProgressView" | "Gauge") {
+                    1.0
+                } else {
+                    100.0
+                },
+                node.id,
+                &mut tmp_diags,
+            );
+            if value_min.is_none() {
+                value_min = Some(min_v);
+            }
+            if value_max.is_none() {
+                value_max = Some(max_v);
+            }
+            if value_now.is_none() {
+                value_now = node
+                    .control_state
+                    .as_ref()
+                    .and_then(FyreControlState::as_number)
+                    .or_else(|| node.attr("value").and_then(|v| v.trim().parse::<f64>().ok()))
+                    .filter(|v| v.is_finite());
+            }
+        }
+        _ => {}
+    }
+
+    let label = aria.label.clone().or_else(|| {
+        rendered_text
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    });
+
+    env.record_aria_node(FyreAccessibilityNode {
+        node_id: node.id,
+        parent_id: node.parent_id,
+        tag: node.tag.clone(),
+        role: aria.role.clone(),
+        label,
+        description: aria.description.clone(),
+        level,
+        checked,
+        selected: aria.selected,
+        expanded,
+        disabled: is_disabled,
+        value_now,
+        value_min,
+        value_max,
+        value_text: aria.value_text.clone(),
+        live: aria.live.clone(),
+        text_value: rendered_text.map(str::to_owned),
+    });
+}
+
+fn plan_builtin_children<T: NodeTreeView>(
+    env: &RenderEnv<'_, T>,
+    node: &FyreNode,
+    style: &IcedComputedStyle,
+    _depth: usize,
+) -> (BuiltinPlan, Vec<FyreNodeId>) {
+    let id = node.id;
+    let mut diags = Vec::new();
+    let res = match node.tag.as_str() {
+        "Column" | "VStack" | "Form" | "NavigationStack" | "Row" | "HStack" | "Stack"
+        | "ZStack" | "Grid" | "Container" | "Scrollable" | "ScrollView" | "Tab" | "Tooltip"
+        | "MouseArea" | "PhaseAnimator" | "KeyframeAnimator" => {
+            let kids = collect_visible_child_ids(env.tree, node);
+            (BuiltinPlan::VisibleChildren { count: kids.len() }, kids)
+        }
+        "Modal" | "Dialog" => {
+            let open = SafeAttributes::explicit_bool(&node.attributes, "open", true);
+            if !open {
+                (BuiltinPlan::VisibleChildren { count: 0 }, Vec::new())
+            } else {
+                let kids = collect_visible_child_ids(env.tree, node);
+                (BuiltinPlan::VisibleChildren { count: kids.len() }, kids)
+            }
+        }
+        "DisclosureGroup" => {
+            let expanded = node
+                .control_state
+                .as_ref()
+                .and_then(FyreControlState::as_bool)
+                .unwrap_or_else(|| {
+                    SafeAttributes::explicit_bool(&node.attributes, "isExpanded", false)
+                });
+            if expanded {
+                let kids = collect_visible_child_ids(env.tree, node);
+                (BuiltinPlan::VisibleChildren { count: kids.len() }, kids)
+            } else {
+                (BuiltinPlan::VisibleChildren { count: 0 }, Vec::new())
+            }
+        }
+        "KeyedColumn" => {
+            let kids = collect_visible_child_ids(env.tree, node);
+            (BuiltinPlan::KeyedChildren { ids: kids.clone() }, kids)
+        }
+        "List" | "LazyVStack" => {
+            let all_kids = collect_visible_child_ids(env.tree, node);
+            let total = all_kids.len();
+            if total == 0 {
+                (
+                    BuiltinPlan::VirtualizedChildren {
+                        window: compute_virtual_window(0, 0.0, 600.0, 40.0, DEFAULT_VIRTUAL_OVERSCAN),
+                        item_count: 0,
+                    },
+                    Vec::new(),
+                )
+            } else {
+                let scroll = env.scroll_metrics_for(id);
+                let item_h = SafeAttributes::non_negative_f32(
+                    &node.attributes,
+                    "itemHeight",
+                    40.0,
+                    id,
+                    &mut diags,
+                )
+                .max(16.0);
+                let vp_h = resolve_virtual_viewport_height(node, style, scroll, id, &mut diags);
+                let window = compute_virtual_window(
+                    total,
+                    scroll.offset_y,
+                    vp_h,
+                    item_h,
+                    DEFAULT_VIRTUAL_OVERSCAN,
+                );
+                env.record_virtual_window(id, window);
+                let slice: Vec<FyreNodeId> =
+                    all_kids[window.start_index..window.end_index].to_vec();
+                let item_count = slice.len();
+                (BuiltinPlan::VirtualizedChildren { window, item_count }, slice)
+            }
+        }
+        "Card" | "GroupBox" | "Section" => {
+            let mut to_visit = Vec::new();
+            let header = env.tree.find_slot_child(id, "header");
+            if let Some(hid) = header {
+                to_visit.push(hid);
+            }
+            let body = collect_visible_child_ids(env.tree, node);
+            let body_count = body.len();
+            to_visit.extend(body);
+            let footer = env.tree.find_slot_child(id, "footer");
+            if let Some(fid) = footer {
+                to_visit.push(fid);
+            }
+            (
+                BuiltinPlan::CardSlots {
+                    has_header: header.is_some(),
+                    body_count,
+                    has_footer: footer.is_some(),
+                },
+                to_visit,
+            )
+        }
+        "NavigationSplitView" => {
+            let mut to_visit = Vec::new();
+            let sb = env.tree.find_slot_child(id, "sidebar");
+            if let Some(sid) = sb {
+                to_visit.push(sid);
+            }
+            let dt = env.tree.find_slot_child(id, "detail");
+            let mut fallback_count = 0;
+            if let Some(did) = dt {
+                to_visit.push(did);
+            } else {
+                let kids = collect_visible_child_ids(env.tree, node);
+                fallback_count = kids.len();
+                to_visit.extend(kids);
+            }
+            (
+                BuiltinPlan::SplitView {
+                    has_sidebar: sb.is_some(),
+                    has_detail: dt.is_some(),
+                    fallback_count,
+                },
+                to_visit,
+            )
+        }
+        "TabView" => {
+            let selected = node
+                .control_state
+                .as_ref()
+                .and_then(FyreControlState::as_selection)
+                .or_else(|| node.attr("selection"))
+                .unwrap_or("");
+            let tab_nodes: Vec<&FyreNode> = node
+                .child_ids
+                .iter()
+                .filter_map(|&cid| env.tree.node(cid))
+                .filter(|c| c.kind == FyreNodeKind::Element && c.tag == "Tab")
+                .collect();
+            let active_key = if !selected.is_empty() {
+                selected.to_owned()
+            } else {
+                tab_nodes
+                    .first()
+                    .and_then(|t| {
+                        t.attr("value").or_else(|| t.attr("id")).or_else(|| t.attr("label"))
+                    })
+                    .unwrap_or("0")
+                    .to_owned()
+            };
+            let mut tab_entries = Vec::with_capacity(tab_nodes.len());
+            let mut active_kids = Vec::new();
+            for (idx, tnode) in tab_nodes.iter().enumerate() {
+                let key = tnode
+                    .attr("value")
+                    .or_else(|| tnode.attr("id"))
+                    .or_else(|| tnode.attr("label"))
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| idx.to_string());
+                let label = tnode.attr("label").unwrap_or(&key).to_owned();
+                if key == active_key && active_kids.is_empty() {
+                    active_kids = collect_visible_child_ids(env.tree, tnode);
+                }
+                tab_entries.push((key, label));
+            }
+            let active_child_count = active_kids.len();
+            (BuiltinPlan::TabView { tab_entries, active_key, active_child_count }, active_kids)
+        }
+        "Image" | "AsyncImage" => {
+            let raw_src = node.attr("src").unwrap_or("");
+            let safe_src = if raw_src.is_empty() {
+                None
+            } else {
+                SafeAttributes::safe_url_for_context(
+                    raw_src,
+                    "src",
+                    UrlContext::Image,
+                    id,
+                    &mut diags,
+                )
+            };
+            let phase = match safe_src {
+                Some(ref u) => env.images.resolve_non_blocking(u),
+                None if !raw_src.is_empty() => {
+                    AsyncImagePhase::Failure("Unsafe image URL".to_owned())
+                }
+                None => AsyncImagePhase::Empty,
+            };
+            let slot_name = match &phase {
+                AsyncImagePhase::Success(_) => "phase.success",
+                AsyncImagePhase::Empty => "phase.empty",
+                AsyncImagePhase::Failure(_) => "phase.failure",
+            };
+            let slot_id = env.tree.find_slot_child(id, slot_name);
+            let mut visit = Vec::new();
+            if let Some(sid) = slot_id {
+                visit.push(sid);
+            }
+            (BuiltinPlan::AsyncImage { phase, has_slot: slot_id.is_some() }, visit)
+        }
+        "ContentUnavailableView" => {
+            let slot_id = env.tree.find_slot_child(id, "actions");
+            let mut visit = Vec::new();
+            if let Some(sid) = slot_id {
+                visit.push(sid);
+            }
+            (BuiltinPlan::ContentUnavailable { has_actions: slot_id.is_some() }, visit)
+        }
+        "PaneGrid" => {
+            let visible_child_ids = collect_visible_child_ids(env.tree, node);
+            let pane_titles: Vec<String> = visible_child_ids
+                .iter()
+                .enumerate()
+                .map(|(i, &cid)| {
+                    env.tree
+                        .node(cid)
+                        .and_then(|c| c.attr("title"))
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("Pane {}", i + 1))
+                })
+                .collect();
+            let child_count = visible_child_ids.len();
+            (BuiltinPlan::PaneGrid { pane_titles, child_count }, visible_child_ids)
+        }
+        "Text" | "Heading" | "Title" | "Label" | "Badge" | "Markdown" | "Button" | "Link"
+        | "NavigationLink" | "TextInput" | "TextField" | "SecureField" | "TextEditor"
+        | "Checkbox" | "Toggler" | "Toggle" | "Radio" | "Slider" | "VerticalSlider" | "Stepper"
+        | "PickList" | "Picker" | "ComboBox" | "ProgressBar" | "ProgressView" | "Gauge"
+        | "Canvas" | "Rectangle" | "RoundedRectangle" | "Circle" | "Capsule" | "Svg"
+        | "FontFace" | "Table" | "TableColumn" | "TableRow" | "TableCell" | "Space" | "Spacer"
+        | "Rule" | "Divider" => (BuiltinPlan::Leaf, Vec::new()),
+        _ => {
+            let kids = collect_visible_child_ids(env.tree, node);
+            (BuiltinPlan::VisibleChildren { count: kids.len() }, kids)
+        }
+    };
+    env.push_diags(diags);
+    res
+}
+
+fn resolve_virtual_viewport_height(
+    node: &FyreNode,
+    style: &IcedComputedStyle,
+    scroll: FyreScrollMetrics,
+    id: FyreNodeId,
+    diags: &mut Vec<FyreDiagnostic>,
+) -> f64 {
+    if scroll.viewport_height.is_finite() && scroll.viewport_height > 0.0 {
+        return scroll.viewport_height;
+    }
+    if let Some(Length::Fixed(h)) = style.height
+        && h.is_finite()
+        && h > 0.0
+    {
+        return f64::from(h);
+    }
+    if node.attr("height").is_some() {
+        return f64::from(
+            SafeAttributes::non_negative_f32(&node.attributes, "height", 400.0, id, diags)
+                .max(40.0),
+        );
+    }
+    600.0
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -598,24 +1582,29 @@ struct ConsumedBoxStyle {
 }
 
 #[allow(clippy::too_many_lines)]
-fn render_builtin_widget<'a, T: NodeTreeView>(
+fn build_builtin_widget<'a, T: NodeTreeView>(
     env: &RenderEnv<'a, T>,
     node: &'a FyreNode,
     style: &IcedComputedStyle,
     aria: &FyreAriaMetadata,
-    depth: usize,
+    plan: BuiltinPlan,
+    results: &mut Vec<Element<'a, FyreMessage>>,
+    is_disabled: bool,
 ) -> (Element<'a, FyreMessage>, Option<String>, ConsumedBoxStyle) {
     let mut diags = Vec::new();
-    let tag = node.tag_name.as_str();
+    let tag = node.tag.as_str();
     let id = node.id;
-    let is_disabled = node.is_disabled() || style.disabled || aria.disabled == Some(true);
     let palette = ThemePalette::for_mode(env.state.dark_theme);
     let opacity = style.opacity.unwrap_or(1.0).clamp(0.0, 1.0);
 
     let result: (Element<'a, FyreMessage>, Option<String>, ConsumedBoxStyle) = match tag {
         // ---- Layout Stacks & Grids ----
         "Column" | "VStack" | "Form" | "NavigationStack" => {
-            let kids = render_visible_children(env, node, depth + 1);
+            let count = match plan {
+                BuiltinPlan::VisibleChildren { count } => count,
+                _ => 0,
+            };
+            let kids = split_last(results, count);
             let spacing = style.spacing.unwrap_or_else(|| {
                 SafeAttributes::non_negative_f32(&node.attributes, "spacing", 10.0, id, &mut diags)
             });
@@ -627,15 +1616,13 @@ fn render_builtin_widget<'a, T: NodeTreeView>(
             (col.into(), None, ConsumedBoxStyle::default())
         }
         "KeyedColumn" => {
-            let mut items = Vec::new();
-            for &cid in &node.child_ids {
-                if let Some(c) = env.tree.node(cid)
-                    && c.attr("template").is_none()
-                    && !(c.kind == FyreNodeKind::Text && c.text_value.trim().is_empty())
-                {
-                    items.push((cid.0, render_node(env, cid, depth + 1)));
-                }
-            }
+            let ids = match plan {
+                BuiltinPlan::KeyedChildren { ids } => ids,
+                _ => Vec::new(),
+            };
+            let kids = split_last(results, ids.len());
+            let items: Vec<(u64, Element<'a, FyreMessage>)> =
+                ids.into_iter().map(|nid| nid.0).zip(kids).collect();
             let spacing = style.spacing.unwrap_or(8.0);
             (
                 keyed_column(items).spacing(spacing).width(Length::Fill).into(),
@@ -644,7 +1631,11 @@ fn render_builtin_widget<'a, T: NodeTreeView>(
             )
         }
         "Row" | "HStack" => {
-            let kids = render_visible_children(env, node, depth + 1);
+            let count = match plan {
+                BuiltinPlan::VisibleChildren { count } => count,
+                _ => 0,
+            };
+            let kids = split_last(results, count);
             let spacing = style.spacing.unwrap_or_else(|| {
                 SafeAttributes::non_negative_f32(&node.attributes, "spacing", 10.0, id, &mut diags)
             });
@@ -662,11 +1653,19 @@ fn render_builtin_widget<'a, T: NodeTreeView>(
             }
         }
         "Stack" | "ZStack" => {
-            let kids = render_visible_children(env, node, depth + 1);
+            let count = match plan {
+                BuiltinPlan::VisibleChildren { count } => count,
+                _ => 0,
+            };
+            let kids = split_last(results, count);
             (stack(kids).into(), None, ConsumedBoxStyle::default())
         }
         "Grid" => {
-            let kids = render_visible_children(env, node, depth + 1);
+            let count = match plan {
+                BuiltinPlan::VisibleChildren { count } => count,
+                _ => 0,
+            };
+            let kids = split_last(results, count);
             let cols = node
                 .attr("columns")
                 .and_then(|c| c.trim().parse::<usize>().ok())
@@ -693,7 +1692,11 @@ fn render_builtin_widget<'a, T: NodeTreeView>(
             )
         }
         "Container" => {
-            let kids = render_visible_children(env, node, depth + 1);
+            let count = match plan {
+                BuiltinPlan::VisibleChildren { count } => count,
+                _ => 0,
+            };
+            let kids = split_last(results, count);
             let content: Element<'a, FyreMessage> = if kids.len() == 1 {
                 kids.into_iter().next().expect("len == 1")
             } else {
@@ -702,6 +1705,16 @@ fn render_builtin_widget<'a, T: NodeTreeView>(
             (container(content).into(), None, ConsumedBoxStyle::default())
         }
         "Card" | "GroupBox" | "Section" => {
+            let (has_header, body_count, has_footer) = match plan {
+                BuiltinPlan::CardSlots { has_header, body_count, has_footer } => {
+                    (has_header, body_count, has_footer)
+                }
+                _ => (false, 0, false),
+            };
+            let footer_el = has_footer.then(|| results.pop().unwrap_or_else(|| space().into()));
+            let body_els = split_last(results, body_count);
+            let header_el = has_header.then(|| results.pop().unwrap_or_else(|| space().into()));
+
             let mut body_kids = Vec::new();
             if let Some(title) = node
                 .attr("title")
@@ -724,10 +1737,10 @@ fn render_builtin_widget<'a, T: NodeTreeView>(
                         .into(),
                 );
             }
-            if let Some(slot_id) = env.tree.find_slot_child(id, "header") {
-                body_kids.push(render_node(env, slot_id, depth + 1));
+            if let Some(h_el) = header_el {
+                body_kids.push(h_el);
             }
-            body_kids.extend(render_visible_children(env, node, depth + 1));
+            body_kids.extend(body_els);
             if let Some(footer) = node.attr("footer") {
                 body_kids.push(
                     text(footer.to_owned())
@@ -736,8 +1749,8 @@ fn render_builtin_widget<'a, T: NodeTreeView>(
                         .into(),
                 );
             }
-            if let Some(slot_id) = env.tree.find_slot_child(id, "footer") {
-                body_kids.push(render_node(env, slot_id, depth + 1));
+            if let Some(f_el) = footer_el {
+                body_kids.push(f_el);
             }
             let inner = column(body_kids).spacing(style.spacing.unwrap_or(8.0)).width(Length::Fill);
             let bg = apply_opacity(style.background.unwrap_or(palette.card_bg), opacity);
@@ -774,7 +1787,11 @@ fn render_builtin_widget<'a, T: NodeTreeView>(
             )
         }
         "Scrollable" | "ScrollView" => {
-            let kids = render_visible_children(env, node, depth + 1);
+            let count = match plan {
+                BuiltinPlan::VisibleChildren { count } => count,
+                _ => 0,
+            };
+            let kids = split_last(results, count);
             let dir_attr = node.attr("direction").unwrap_or("vertical").trim().to_ascii_lowercase();
             let scroll_dir = match dir_attr.as_str() {
                 "horizontal" => scrollable::Direction::Horizontal(scrollable::Scrollbar::default()),
@@ -828,36 +1845,32 @@ fn render_builtin_widget<'a, T: NodeTreeView>(
                 .direction(scroll_dir)
                 .width(scroll_width)
                 .height(scroll_height)
-                .on_scroll(move |vp| {
-                    let off = vp.absolute_offset();
-                    let b = vp.bounds();
-                    let cb = vp.content_bounds();
-                    FyreMessage::Scrolled(
-                        id,
-                        FyreScrollMetrics {
-                            offset_x: f64::from(off.x),
-                            offset_y: f64::from(off.y),
-                            content_width: f64::from(cb.width),
-                            content_height: f64::from(cb.height),
-                            viewport_width: f64::from(b.width),
-                            viewport_height: f64::from(b.height),
-                        },
-                    )
-                });
+                .on_scroll(move |vp| scroll_viewport_to_msg(id, vp));
             (
                 scroll.into(),
                 None,
                 ConsumedBoxStyle { width: true, height: true, ..ConsumedBoxStyle::default() },
             )
         }
-        "List" => {
-            let selected = node
-                .control_state
-                .as_ref()
-                .and_then(FyreControlState::as_selection)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .or_else(|| node.attr("selection").filter(|s| !s.is_empty()).map(str::to_owned));
+        "List" | "LazyVStack" => {
+            let (mut window, item_count) = match plan {
+                BuiltinPlan::VirtualizedChildren { window, item_count } => (window, item_count),
+                _ => (
+                    compute_virtual_window(0, 0.0, 600.0, 40.0, DEFAULT_VIRTUAL_OVERSCAN),
+                    0,
+                ),
+            };
+            let kids = split_last(results, item_count);
+            let selected = if tag == "List" {
+                node.control_state
+                    .as_ref()
+                    .and_then(FyreControlState::as_selection)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| node.attr("selection").filter(|s| !s.is_empty()).map(str::to_owned))
+            } else {
+                None
+            };
             let list_height = style
                 .height
                 .or_else(|| {
@@ -866,7 +1879,7 @@ fn render_builtin_widget<'a, T: NodeTreeView>(
                             SafeAttributes::non_negative_f32(
                                 &node.attributes,
                                 "height",
-                                200.0,
+                                240.0,
                                 id,
                                 &mut diags,
                             )
@@ -875,60 +1888,114 @@ fn render_builtin_widget<'a, T: NodeTreeView>(
                     })
                 })
                 .unwrap_or(Length::Shrink);
-            let kids = render_visible_children(env, node, depth + 1);
-            let items: Vec<Element<'a, FyreMessage>> = if !kids.is_empty() {
-                kids
-            } else {
-                parse_options_list(node, env.tree)
-                    .into_iter()
-                    .map(|opt| {
-                        let is_sel = selected.as_deref() == Some(opt.as_str());
-                        let opt_msg = opt.clone();
-                        button(text(opt).size(13))
+
+            let mut items: Vec<Element<'a, FyreMessage>> = Vec::new();
+            if !kids.is_empty() {
+                if window.top_spacer_px > 0 {
+                    #[allow(clippy::cast_precision_loss)]
+                    items.push(space::vertical().height(Length::Fixed(window.top_spacer_px as f32)).into());
+                }
+                items.extend(kids);
+                if window.bottom_spacer_px > 0 {
+                    #[allow(clippy::cast_precision_loss)]
+                    items.push(
+                        space::vertical()
+                            .height(Length::Fixed(window.bottom_spacer_px as f32))
+                            .into(),
+                    );
+                }
+            } else if tag == "List" {
+                let all_opts = parse_options_list(node, env.tree);
+                let scroll = env.scroll_metrics_for(id);
+                let vp_h = resolve_virtual_viewport_height(node, style, scroll, id, &mut diags);
+                window = compute_virtual_window(
+                    all_opts.len(),
+                    scroll.offset_y,
+                    vp_h,
+                    36.0,
+                    DEFAULT_VIRTUAL_OVERSCAN,
+                );
+                env.record_virtual_window(id, window);
+                if window.top_spacer_px > 0 {
+                    #[allow(clippy::cast_precision_loss)]
+                    items.push(space::vertical().height(Length::Fixed(window.top_spacer_px as f32)).into());
+                }
+                for opt in &all_opts[window.start_index..window.end_index] {
+                    let is_sel = selected.as_deref() == Some(opt.as_str());
+                    let opt_msg = opt.clone();
+                    items.push(
+                        button(text(opt.clone()).size(13))
                             .width(Length::Fill)
                             .padding(Padding::from([7, 12]))
                             .style(if is_sel { button::primary } else { button::secondary })
                             .on_press_maybe(
-                                (!is_disabled).then_some(FyreMessage::SelectionChanged(id, opt_msg)),
+                                (!is_disabled)
+                                    .then_some(FyreMessage::SelectionChanged(id, opt_msg)),
                             )
-                            .into()
-                    })
-                    .collect()
-            };
+                            .into(),
+                    );
+                }
+                if window.bottom_spacer_px > 0 {
+                    #[allow(clippy::cast_precision_loss)]
+                    items.push(
+                        space::vertical()
+                            .height(Length::Fixed(window.bottom_spacer_px as f32))
+                            .into(),
+                    );
+                }
+            }
+
             let list_col = column(items).spacing(style.spacing.unwrap_or(6.0)).width(Length::Fill);
             (
                 scrollable(list_col)
                     .id(widget_id_for_node(id))
                     .width(style.width.unwrap_or(Length::Fill))
                     .height(list_height)
+                    .on_scroll(move |vp| scroll_viewport_to_msg(id, vp))
                     .into(),
                 selected,
                 ConsumedBoxStyle { width: true, height: true, ..ConsumedBoxStyle::default() },
             )
         }
         "NavigationSplitView" => {
-            let kids = render_visible_children(env, node, depth + 1);
+            let (has_sidebar, has_detail, fallback_count) = match plan {
+                BuiltinPlan::SplitView { has_sidebar, has_detail, fallback_count } => {
+                    (has_sidebar, has_detail, fallback_count)
+                }
+                _ => (false, false, 0),
+            };
+            let fallback_els = split_last(results, fallback_count);
+            let detail_el = has_detail.then(|| results.pop().unwrap_or_else(|| space().into()));
+            let sidebar_el = has_sidebar.then(|| results.pop().unwrap_or_else(|| space().into()));
             let mut parts: Vec<Element<'a, FyreMessage>> = Vec::new();
-            if let Some(sb) = env.tree.find_slot_child(id, "sidebar") {
-                parts.push(
-                    container(render_node(env, sb, depth + 1)).width(Length::Fixed(240.0)).into(),
-                );
+            if let Some(sb) = sidebar_el {
+                parts.push(container(sb).width(Length::Fixed(240.0)).into());
                 parts.push(rule::vertical(1).into());
             }
-            if let Some(dt) = env.tree.find_slot_child(id, "detail") {
-                parts.push(container(render_node(env, dt, depth + 1)).width(Length::Fill).into());
-            } else if !kids.is_empty() {
-                parts.extend(kids);
+            if let Some(dt) = detail_el {
+                parts.push(container(dt).width(Length::Fill).into());
+            } else {
+                parts.extend(fallback_els);
             }
             (row(parts).spacing(12).width(Length::Fill).into(), None, ConsumedBoxStyle::default())
         }
         "DisclosureGroup" => {
+            let count = match plan {
+                BuiltinPlan::VisibleChildren { count } => count,
+                _ => 0,
+            };
+            let kids = split_last(results, count);
             let expanded = node
                 .control_state
                 .as_ref()
                 .and_then(FyreControlState::as_bool)
-                .unwrap_or_else(|| SafeAttributes::explicit_bool(&node.attributes, "isExpanded", false));
-            let label = node.attr("label").unwrap_or("Details");
+                .unwrap_or_else(|| {
+                    SafeAttributes::explicit_bool(&node.attributes, "isExpanded", false)
+                });
+            let label = node
+                .attr("label")
+                .or(aria.label.as_deref())
+                .unwrap_or("Details");
             let arrow = if expanded { "▾" } else { "▸" };
             let header = button(
                 text(format!("{arrow} {label}"))
@@ -938,9 +2005,7 @@ fn render_builtin_widget<'a, T: NodeTreeView>(
             .style(button::secondary)
             .on_press_maybe((!is_disabled).then_some(FyreMessage::ToggleChanged(id, !expanded)));
             let mut items: Vec<Element<'a, FyreMessage>> = vec![header.into()];
-            if expanded {
-                items.extend(render_visible_children(env, node, depth + 1));
-            }
+            items.extend(kids);
             (
                 column(items).spacing(8).width(Length::Fill).into(),
                 Some(label.to_owned()),
@@ -948,38 +2013,15 @@ fn render_builtin_widget<'a, T: NodeTreeView>(
             )
         }
         "TabView" => {
-            let selected = node
-                .control_state
-                .as_ref()
-                .and_then(FyreControlState::as_selection)
-                .or_else(|| node.attr("selection"))
-                .unwrap_or("");
-            let tab_nodes: Vec<&FyreNode> = node
-                .child_ids
-                .iter()
-                .filter_map(|&cid| env.tree.node(cid))
-                .filter(|c| c.kind == FyreNodeKind::Element && c.tag_name == "Tab")
-                .collect();
-            let active_key = if !selected.is_empty() {
-                selected.to_owned()
-            } else {
-                tab_nodes
-                    .first()
-                    .and_then(|t| t.attr("value").or_else(|| t.attr("id")).or_else(|| t.attr("label")))
-                    .unwrap_or("0")
-                    .to_owned()
+            let (tab_entries, active_key, active_child_count) = match plan {
+                BuiltinPlan::TabView { tab_entries, active_key, active_child_count } => {
+                    (tab_entries, active_key, active_child_count)
+                }
+                _ => (Vec::new(), String::new(), 0),
             };
-
-            let mut tab_bar: Vec<Element<'a, FyreMessage>> = Vec::new();
-            let mut active_content: Option<Element<'a, FyreMessage>> = None;
-            for (idx, tnode) in tab_nodes.iter().enumerate() {
-                let key = tnode
-                    .attr("value")
-                    .or_else(|| tnode.attr("id"))
-                    .or_else(|| tnode.attr("label"))
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| idx.to_string());
-                let label = tnode.attr("label").unwrap_or(&key).to_owned();
+            let active_kids = split_last(results, active_child_count);
+            let mut tab_bar: Vec<Element<'a, FyreMessage>> = Vec::with_capacity(tab_entries.len());
+            for (key, label) in tab_entries {
                 let is_active = key == active_key;
                 let key_msg = key.clone();
                 let tab_btn = button(text(label).size(13))
@@ -989,21 +2031,21 @@ fn render_builtin_widget<'a, T: NodeTreeView>(
                         (!is_disabled).then_some(FyreMessage::SelectionChanged(id, key_msg)),
                     );
                 tab_bar.push(tab_btn.into());
-                if is_active {
-                    let kids = render_visible_children(env, tnode, depth + 1);
-                    active_content = Some(column(kids).spacing(8).width(Length::Fill).into());
-                }
             }
             let mut layout_col =
                 column![row(tab_bar).spacing(6).wrap().vertical_spacing(6), rule::horizontal(1)]
                     .spacing(10);
-            if let Some(body) = active_content {
-                layout_col = layout_col.push(body);
+            if !active_kids.is_empty() {
+                layout_col = layout_col.push(column(active_kids).spacing(8).width(Length::Fill));
             }
             (layout_col.width(Length::Fill).into(), None, ConsumedBoxStyle::default())
         }
         "Tab" => {
-            let kids = render_visible_children(env, node, depth + 1);
+            let count = match plan {
+                BuiltinPlan::VisibleChildren { count } => count,
+                _ => 0,
+            };
+            let kids = split_last(results, count);
             (
                 column(kids).spacing(8).into(),
                 node.attr("label").map(str::to_owned),
@@ -1012,6 +2054,11 @@ fn render_builtin_widget<'a, T: NodeTreeView>(
         }
         "Modal" | "Dialog" => {
             let open = SafeAttributes::explicit_bool(&node.attributes, "open", true);
+            let count = match plan {
+                BuiltinPlan::VisibleChildren { count } => count,
+                _ => 0,
+            };
+            let kids = split_last(results, count);
             if !open {
                 return (space().into(), None, ConsumedBoxStyle::default());
             }
@@ -1027,7 +2074,7 @@ fn render_builtin_widget<'a, T: NodeTreeView>(
             if let Some(msg) = node.attr("message") {
                 content.push(text(msg.to_owned()).size(14).into());
             }
-            content.extend(render_visible_children(env, node, depth + 1));
+            content.extend(kids);
             let modal_box = container(column(content).spacing(10))
                 .padding(16)
                 .style(move |_| container::Style {
@@ -1047,6 +2094,11 @@ fn render_builtin_widget<'a, T: NodeTreeView>(
             )
         }
         "Tooltip" => {
+            let count = match plan {
+                BuiltinPlan::VisibleChildren { count } => count,
+                _ => 0,
+            };
+            let kids = split_last(results, count);
             let tip_text = node.attr("text").unwrap_or("Tooltip").to_owned();
             let pos = match node.attr("position").unwrap_or("top") {
                 "bottom" => tooltip::Position::Bottom,
@@ -1055,7 +2107,6 @@ fn render_builtin_widget<'a, T: NodeTreeView>(
                 "follow" => tooltip::Position::FollowCursor,
                 _ => tooltip::Position::Top,
             };
-            let kids = render_visible_children(env, node, depth + 1);
             let target: Element<'a, FyreMessage> = if kids.len() == 1 {
                 kids.into_iter().next().expect("len == 1")
             } else {
@@ -1141,15 +2192,27 @@ fn render_builtin_widget<'a, T: NodeTreeView>(
             {
                 content = format!("{icon} {content}");
             }
-            let default_size = match tag {
-                "Heading" | "Title" => match node.attr("level").or(node.attr("aria-level")) {
-                    Some("1") => 26.0,
-                    Some("2") => 21.0,
-                    Some("3") => 17.0,
+            let is_heading_semantic =
+                matches!(tag, "Heading" | "Title") || aria.role.as_deref() == Some("heading");
+            let heading_level = aria.level.or_else(|| {
+                node.attr("level")
+                    .and_then(|l| l.trim().parse::<u8>().ok())
+                    .map(|l| l.clamp(1, 6))
+            });
+            let default_size = if is_heading_semantic {
+                match heading_level {
+                    Some(1) => 26.0,
+                    Some(2) => 21.0,
+                    Some(3) => 17.0,
+                    Some(4) => 15.0,
+                    Some(5) => 14.0,
+                    Some(6) => 13.0,
                     _ => 22.0,
-                },
-                "Badge" => 12.0,
-                _ => 14.0,
+                }
+            } else if tag == "Badge" {
+                12.0
+            } else {
+                14.0
             };
             let sz = style.font_size.unwrap_or_else(|| {
                 if node.attr("size").is_some() {
@@ -1168,7 +2231,7 @@ fn render_builtin_widget<'a, T: NodeTreeView>(
             let font_spec = resolve_font(
                 style.font_family.as_deref(),
                 style.font_weight,
-                style.bold || matches!(tag, "Heading" | "Title" | "Badge"),
+                style.bold || is_heading_semantic || tag == "Badge",
                 style.italic,
             );
             let resolved_color = style
@@ -1265,7 +2328,11 @@ fn render_builtin_widget<'a, T: NodeTreeView>(
         "Button" => {
             let label = env.tree.text_content(id);
             let display_label = if label.trim().is_empty() {
-                node.attr("title").or_else(|| node.attr("label")).unwrap_or("Button").to_owned()
+                node.attr("title")
+                    .or_else(|| node.attr("label"))
+                    .or(aria.label.as_deref())
+                    .unwrap_or("Button")
+                    .to_owned()
             } else {
                 label.trim().to_owned()
             };
@@ -1379,20 +2446,25 @@ fn render_builtin_widget<'a, T: NodeTreeView>(
         }
         "Link" | "NavigationLink" => {
             let raw_dest = node.attr("destination").or_else(|| node.attr("href")).unwrap_or("");
+            let ctx = if tag == "NavigationLink" { UrlContext::Navigation } else { UrlContext::Link };
             let safe_dest = if raw_dest.is_empty() {
                 None
             } else {
-                SafeAttributes::safe_url(raw_dest, "destination", false, id, &mut diags)
+                SafeAttributes::safe_url_for_context(raw_dest, "destination", ctx, id, &mut diags)
             };
             let label = env.tree.text_content(id);
             let display = if label.trim().is_empty() {
-                node.attr("title").unwrap_or(raw_dest).to_owned()
+                node.attr("title")
+                    .or(aria.label.as_deref())
+                    .unwrap_or(raw_dest)
+                    .to_owned()
             } else {
                 label.trim().to_owned()
             };
             let msg = match safe_dest {
                 Some(dest) if tag == "NavigationLink" => FyreMessage::Navigate(dest),
                 Some(dest) => FyreMessage::LinkClicked(id, dest),
+                None if !raw_dest.is_empty() => FyreMessage::NoOp,
                 None => FyreMessage::Activate(id),
             };
             let link_color = apply_opacity(style.color.unwrap_or(palette.accent), opacity);
@@ -1403,7 +2475,11 @@ fn render_builtin_widget<'a, T: NodeTreeView>(
             (btn.into(), Some(display), ConsumedBoxStyle::default())
         }
         "MouseArea" => {
-            let kids = render_visible_children(env, node, depth + 1);
+            let count = match plan {
+                BuiltinPlan::VisibleChildren { count } => count,
+                _ => 0,
+            };
+            let kids = split_last(results, count);
             let inner: Element<'a, FyreMessage> = if kids.len() == 1 {
                 kids.into_iter().next().expect("len == 1")
             } else {
@@ -1418,13 +2494,11 @@ fn render_builtin_widget<'a, T: NodeTreeView>(
 
         // ---- Form Controls ----
         "TextInput" | "TextField" | "SecureField" => {
-            let placeholder = node.attr("placeholder").unwrap_or("");
-            let value = node
-                .control_state
-                .as_ref()
-                .and_then(FyreControlState::as_text)
-                .or_else(|| node.attr("value"))
+            let placeholder = node
+                .attr("placeholder")
+                .or(aria.label.as_deref())
                 .unwrap_or("");
+            let value = env.tree.display_text_for(id);
             let secure = tag == "SecureField"
                 || SafeAttributes::presence_bool(&node.attributes, "secure");
             let mut input = text_input(placeholder, value)
@@ -1443,8 +2517,8 @@ fn render_builtin_widget<'a, T: NodeTreeView>(
                 let mut ed = text_editor(content)
                     .id(widget_id_for_node(id))
                     .height(style.height.unwrap_or(Length::Fixed(110.0)));
-                if let Some(ph) = node.attr("placeholder") {
-                    ed = ed.placeholder(ph);
+                if let Some(ph) = node.attr("placeholder").or(aria.label.as_deref()) {
+                    ed = ed.placeholder(ph.to_owned());
                 }
                 if !is_disabled {
                     ed = ed.on_action(move |action| FyreMessage::TextEditorAction(id, action));
@@ -1455,7 +2529,7 @@ fn render_builtin_widget<'a, T: NodeTreeView>(
                     ConsumedBoxStyle { height: style.height.is_some(), ..ConsumedBoxStyle::default() },
                 )
             } else {
-                let val = node.attr("value").unwrap_or("").to_owned();
+                let val = env.tree.display_text_for(id).to_owned();
                 (text(val.clone()).size(13).into(), Some(val), ConsumedBoxStyle::default())
             }
         }
@@ -1465,10 +2539,16 @@ fn render_builtin_widget<'a, T: NodeTreeView>(
                 .as_ref()
                 .and_then(FyreControlState::as_bool)
                 .unwrap_or_else(|| SafeAttributes::presence_bool(&node.attributes, "checked"));
-            let label = node.attr("label").map(str::to_owned).unwrap_or_else(|| {
-                let t = env.tree.text_content(id);
-                t.trim().to_owned()
-            });
+            let label = node
+                .attr("label")
+                .map(str::to_owned)
+                .or_else(|| {
+                    let t = env.tree.text_content(id);
+                    let trimmed = t.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+                })
+                .or_else(|| aria.label.clone())
+                .unwrap_or_default();
             let mut cb = checkbox(checked).label(label.clone());
             if !is_disabled {
                 cb = cb.on_toggle(move |v| FyreMessage::ToggleChanged(id, v));
@@ -1487,10 +2567,16 @@ fn render_builtin_widget<'a, T: NodeTreeView>(
                         SafeAttributes::presence_bool(&node.attributes, "checked"),
                     )
                 });
-            let label = node.attr("label").map(str::to_owned).unwrap_or_else(|| {
-                let t = env.tree.text_content(id);
-                t.trim().to_owned()
-            });
+            let label = node
+                .attr("label")
+                .map(str::to_owned)
+                .or_else(|| {
+                    let t = env.tree.text_content(id);
+                    let trimmed = t.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+                })
+                .or_else(|| aria.label.clone())
+                .unwrap_or_default();
             let mut tg = toggler(is_on).label(label.clone());
             if !is_disabled {
                 tg = tg.on_toggle(move |v| FyreMessage::ToggleChanged(id, v));
@@ -1500,7 +2586,11 @@ fn render_builtin_widget<'a, T: NodeTreeView>(
         "Radio" => {
             let value = node.attr("value").unwrap_or("option").to_owned();
             let is_selected = is_radio_selected(node);
-            let label = node.attr("label").map(str::to_owned).unwrap_or_else(|| value.clone());
+            let label = node
+                .attr("label")
+                .or(aria.label.as_deref())
+                .map(str::to_owned)
+                .unwrap_or_else(|| value.clone());
             let mut r = radio(label.clone(), true, is_selected.then_some(true), move |_| {
                 if is_disabled {
                     FyreMessage::NoOp
@@ -1520,7 +2610,8 @@ fn render_builtin_widget<'a, T: NodeTreeView>(
             (r.into(), Some(label), ConsumedBoxStyle::default())
         }
         "Slider" | "VerticalSlider" => {
-            let (min_v, max_v) = SafeAttributes::closed_range(&node.attributes, 0.0, 100.0, id, &mut diags);
+            let (min_v, max_v) =
+                SafeAttributes::closed_range(&node.attributes, 0.0, 100.0, id, &mut diags);
             let step = SafeAttributes::finite_f64(&node.attributes, "step", 1.0, id, &mut diags)
                 .abs()
                 .max(0.01);
@@ -1528,7 +2619,9 @@ fn render_builtin_widget<'a, T: NodeTreeView>(
                 .control_state
                 .as_ref()
                 .and_then(FyreControlState::as_number)
-                .unwrap_or_else(|| SafeAttributes::finite_f64(&node.attributes, "value", min_v, id, &mut diags))
+                .unwrap_or_else(|| {
+                    SafeAttributes::finite_f64(&node.attributes, "value", min_v, id, &mut diags)
+                })
                 .clamp(min_v, max_v);
             if tag == "VerticalSlider" {
                 let vs = vertical_slider(min_v..=max_v, cur, move |v| {
@@ -1550,7 +2643,8 @@ fn render_builtin_widget<'a, T: NodeTreeView>(
             }
         }
         "Stepper" => {
-            let (min_v, max_v) = SafeAttributes::closed_range(&node.attributes, 0.0, 100.0, id, &mut diags);
+            let (min_v, max_v) =
+                SafeAttributes::closed_range(&node.attributes, 0.0, 100.0, id, &mut diags);
             let step = SafeAttributes::finite_f64(&node.attributes, "step", 1.0, id, &mut diags)
                 .abs()
                 .max(0.01);
@@ -1558,19 +2652,27 @@ fn render_builtin_widget<'a, T: NodeTreeView>(
                 .control_state
                 .as_ref()
                 .and_then(FyreControlState::as_number)
-                .unwrap_or_else(|| SafeAttributes::finite_f64(&node.attributes, "value", min_v, id, &mut diags))
+                .unwrap_or_else(|| {
+                    SafeAttributes::finite_f64(&node.attributes, "value", min_v, id, &mut diags)
+                })
                 .clamp(min_v, max_v);
-            let label = node.attr("label").unwrap_or("Value");
+            let label = node.attr("label").or(aria.label.as_deref()).unwrap_or("Value");
             let dec = (cur - step).clamp(min_v, max_v);
             let inc = (cur + step).clamp(min_v, max_v);
             let el = row![
                 text(format!("{label}: {cur:.0}")).size(14),
                 button(text("-").size(14))
                     .padding(Padding::from([4, 10]))
-                    .on_press_maybe((!is_disabled && cur > min_v).then_some(FyreMessage::NumericChanged(id, dec))),
+                    .on_press_maybe(
+                        (!is_disabled && cur > min_v)
+                            .then_some(FyreMessage::NumericChanged(id, dec))
+                    ),
                 button(text("+").size(14))
                     .padding(Padding::from([4, 10]))
-                    .on_press_maybe((!is_disabled && cur < max_v).then_some(FyreMessage::NumericChanged(id, inc))),
+                    .on_press_maybe(
+                        (!is_disabled && cur < max_v)
+                            .then_some(FyreMessage::NumericChanged(id, inc))
+                    ),
             ]
             .spacing(8)
             .align_y(Alignment::Center);
@@ -1588,7 +2690,12 @@ fn render_builtin_widget<'a, T: NodeTreeView>(
             let pl = pick_list(options, selected, move |sel| {
                 if is_disabled { FyreMessage::NoOp } else { FyreMessage::SelectionChanged(id, sel) }
             })
-            .placeholder(node.attr("placeholder").unwrap_or("Select..."));
+            .placeholder(
+                node.attr("placeholder")
+                    .or(aria.label.as_deref())
+                    .unwrap_or("Select...")
+                    .to_owned(),
+            );
             (pl.into(), None, ConsumedBoxStyle::default())
         }
         "ComboBox" => {
@@ -1599,7 +2706,10 @@ fn render_builtin_widget<'a, T: NodeTreeView>(
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
                 .or_else(|| node.attr("selection").filter(|s| !s.is_empty()).map(str::to_owned));
-            let placeholder = node.attr("placeholder").unwrap_or("Search...");
+            let placeholder = node
+                .attr("placeholder")
+                .or(aria.label.as_deref())
+                .unwrap_or("Search...");
             if let Some((_, cb_state)) = env.state.combo_boxes.get(&id) {
                 let cb = combo_box(cb_state, placeholder, selected.as_ref(), move |sel| {
                     if is_disabled {
@@ -1624,7 +2734,8 @@ fn render_builtin_widget<'a, T: NodeTreeView>(
 
         // ---- Indicators & Feedback ----
         "ProgressBar" | "ProgressView" | "Gauge" => {
-            let (min_v, max_v) = SafeAttributes::closed_range(&node.attributes, 0.0, 1.0, id, &mut diags);
+            let (min_v, max_v) =
+                SafeAttributes::closed_range(&node.attributes, 0.0, 1.0, id, &mut diags);
             let indeterminate = SafeAttributes::presence_bool(&node.attributes, "indeterminate");
             if indeterminate {
                 let bar = canvas(FyreIndeterminateBarCanvas {
@@ -1749,13 +2860,16 @@ fn render_builtin_widget<'a, T: NodeTreeView>(
 
         // ---- Media, AsyncImage, Svg, FontFace ----
         "Image" | "AsyncImage" => {
-            let alt = node.attr("alt").unwrap_or("Image").to_owned();
-            let raw_src = node.attr("src").unwrap_or("");
-            let safe_src = if raw_src.is_empty() {
-                None
-            } else {
-                SafeAttributes::safe_url(raw_src, "src", true, id, &mut diags)
+            let (phase, has_slot) = match plan {
+                BuiltinPlan::AsyncImage { phase, has_slot } => (phase, has_slot),
+                _ => (AsyncImagePhase::Empty, false),
             };
+            let slot_el = has_slot.then(|| results.pop().unwrap_or_else(|| space().into()));
+            let alt = node
+                .attr("alt")
+                .or(aria.label.as_deref())
+                .unwrap_or("Image")
+                .to_owned();
             let default_w = if style.image_resizable && node.attr("width").is_none() {
                 Length::Fill
             } else {
@@ -1775,11 +2889,6 @@ fn render_builtin_widget<'a, T: NodeTreeView>(
             let w = style.width.unwrap_or(default_w);
             let h = style.height.unwrap_or(default_h);
             let fit = parse_content_fit(style.image_content_fit.as_deref());
-            let phase = match safe_src {
-                Some(ref u) => env.images.resolve_non_blocking(u),
-                None if !raw_src.is_empty() => AsyncImagePhase::Failure("Unsafe image URL".to_owned()),
-                None => AsyncImagePhase::Empty,
-            };
             let consumed = ConsumedBoxStyle {
                 width: style.width.is_some(),
                 height: style.height.is_some(),
@@ -1792,16 +2901,15 @@ fn render_builtin_widget<'a, T: NodeTreeView>(
                         .height(h)
                         .content_fit(fit)
                         .opacity(opacity);
-                    if let Some(slot_id) = env.tree.find_slot_child(id, "phase.success") {
-                        let slot_el = render_node(env, slot_id, depth + 1);
-                        (column![img_el, slot_el].spacing(6).into(), Some(alt), consumed)
+                    if let Some(s_el) = slot_el {
+                        (column![img_el, s_el].spacing(6).into(), Some(alt), consumed)
                     } else {
                         (img_el.into(), Some(alt), consumed)
                     }
                 }
                 AsyncImagePhase::Empty => {
-                    if let Some(slot_id) = env.tree.find_slot_child(id, "phase.empty") {
-                        (render_node(env, slot_id, depth + 1), Some(alt), consumed)
+                    if let Some(s_el) = slot_el {
+                        (s_el, Some(alt), consumed)
                     } else {
                         (
                             container(
@@ -1817,8 +2925,8 @@ fn render_builtin_widget<'a, T: NodeTreeView>(
                     }
                 }
                 AsyncImagePhase::Failure(err) => {
-                    if let Some(slot_id) = env.tree.find_slot_child(id, "phase.failure") {
-                        (render_node(env, slot_id, depth + 1), Some(alt), consumed)
+                    if let Some(s_el) = slot_el {
+                        (s_el, Some(alt), consumed)
                     } else {
                         (
                             container(
@@ -1837,7 +2945,11 @@ fn render_builtin_widget<'a, T: NodeTreeView>(
             }
         }
         "Svg" => {
-            let alt = node.attr("alt").unwrap_or("Vector").to_owned();
+            let alt = node
+                .attr("alt")
+                .or(aria.label.as_deref())
+                .unwrap_or("Vector")
+                .to_owned();
             let default_w = if style.image_resizable && node.attr("width").is_none() {
                 Length::Fill
             } else {
@@ -1888,15 +3000,17 @@ fn render_builtin_widget<'a, T: NodeTreeView>(
                 )
             }
         }
-        "FontFace" => {
-            // Non-visual declarative font loader node.
-            (
-                space().width(Length::Fixed(0.0)).height(Length::Fixed(0.0)).into(),
-                None,
-                ConsumedBoxStyle::default(),
-            )
-        }
+        "FontFace" => (
+            space().width(Length::Fixed(0.0)).height(Length::Fixed(0.0)).into(),
+            None,
+            ConsumedBoxStyle::default(),
+        ),
         "ContentUnavailableView" => {
+            let has_actions = match plan {
+                BuiltinPlan::ContentUnavailable { has_actions } => has_actions,
+                _ => false,
+            };
+            let actions_el = has_actions.then(|| results.pop().unwrap_or_else(|| space().into()));
             let title = node.attr("title").unwrap_or("Nothing Here").to_owned();
             let desc = node.attr("description").unwrap_or("").to_owned();
             let mut col = column![
@@ -1907,21 +3021,25 @@ fn render_builtin_widget<'a, T: NodeTreeView>(
             ]
             .spacing(8)
             .align_x(Alignment::Center);
-            if let Some(slot_id) = env.tree.find_slot_child(id, "actions") {
-                col = col.push(render_node(env, slot_id, depth + 1));
+            if let Some(a_el) = actions_el {
+                col = col.push(a_el);
             }
-            (container(col).padding(24).width(Length::Fill).into(), Some(title), ConsumedBoxStyle::default())
+            (
+                container(col).padding(24).width(Length::Fill).into(),
+                Some(title),
+                ConsumedBoxStyle::default(),
+            )
         }
 
-        // ---- Advanced Composable Widgets: Table & PaneGrid & Animators ----
+        // ---- Advanced Composable Widgets: Virtualized Table, PaneGrid & Animators ----
         "Table" => {
             let mut col_headers: Vec<String> = Vec::new();
-            let mut rows_data: Vec<Vec<String>> = Vec::new();
+            let mut row_node_ids: Vec<FyreNodeId> = Vec::new();
             for &cid in &node.child_ids {
                 let Some(child) = env.tree.node(cid) else {
                     continue;
                 };
-                match child.tag_name.as_str() {
+                match child.tag.as_str() {
                     "TableColumn" => {
                         if col_headers.len() >= MAX_TABLE_COLUMNS {
                             diags.push(
@@ -1942,25 +3060,7 @@ fn render_builtin_widget<'a, T: NodeTreeView>(
                         }
                     }
                     "TableRow" => {
-                        let mut cells = Vec::new();
-                        for &cell_id in &child.child_ids {
-                            if let Some(cell) = env.tree.node(cell_id)
-                                && cell.tag_name == "TableCell"
-                            {
-                                cells.push(env.tree.text_content(cell_id).trim().to_owned());
-                            }
-                        }
-                        if cells.is_empty() {
-                            diags.push(
-                                FyreDiagnostic::warning(
-                                    diag_codes::VIEW_CONSTRAINT,
-                                    "<TableRow> has 0 <TableCell> children".to_owned(),
-                                )
-                                .with_node(cid),
-                            );
-                        } else {
-                            rows_data.push(cells);
-                        }
+                        row_node_ids.push(cid);
                     }
                     _ => {}
                 }
@@ -1968,53 +3068,142 @@ fn render_builtin_widget<'a, T: NodeTreeView>(
             if col_headers.is_empty() {
                 col_headers.push("Column".to_owned());
             }
+
+            let scroll = env.scroll_metrics_for(id);
+            let row_h = SafeAttributes::non_negative_f32(
+                &node.attributes,
+                "rowHeight",
+                36.0,
+                id,
+                &mut diags,
+            )
+            .max(16.0);
+            let vp_h = resolve_virtual_viewport_height(node, style, scroll, id, &mut diags);
+            let window = compute_virtual_window(
+                row_node_ids.len(),
+                scroll.offset_y,
+                vp_h,
+                row_h,
+                DEFAULT_VIRTUAL_OVERSCAN,
+            );
+            env.record_virtual_window(id, window);
+
+            let mut rows_data: Vec<Vec<String>> = Vec::with_capacity(window.rendered_items);
+            for &row_id in &row_node_ids[window.start_index..window.end_index] {
+                let Some(row_node) = env.tree.node(row_id) else {
+                    continue;
+                };
+                let mut cells = Vec::new();
+                for &cell_id in &row_node.child_ids {
+                    if let Some(cell) = env.tree.node(cell_id)
+                        && cell.tag == "TableCell"
+                    {
+                        cells.push(env.tree.text_content(cell_id).trim().to_owned());
+                    }
+                }
+                if cells.is_empty() {
+                    diags.push(
+                        FyreDiagnostic::warning(
+                            diag_codes::VIEW_CONSTRAINT,
+                            "<TableRow> has 0 <TableCell> children".to_owned(),
+                        )
+                        .with_node(row_id),
+                    );
+                } else {
+                    rows_data.push(cells);
+                }
+            }
+
             let columns_spec: Vec<_> = col_headers
                 .into_iter()
                 .enumerate()
                 .map(|(col_idx, hdr)| {
                     table::column(
-                        text(hdr).size(13).font(Font { weight: font::Weight::Bold, ..Font::DEFAULT }),
+                        text(hdr)
+                            .size(13)
+                            .font(Font { weight: font::Weight::Bold, ..Font::DEFAULT }),
                         move |row_vals: Vec<String>| {
                             text(row_vals.get(col_idx).cloned().unwrap_or_default()).size(13)
                         },
                     )
                 })
                 .collect();
-            (table::table(columns_spec, rows_data).width(Length::Fill).into(), None, ConsumedBoxStyle::default())
+            let tbl: Element<'a, FyreMessage> =
+                table::table(columns_spec, rows_data).width(Length::Fill).into();
+
+            if row_node_ids.len() > VIRTUALIZATION_THRESHOLD {
+                let mut stacked: Vec<Element<'a, FyreMessage>> = Vec::with_capacity(3);
+                if window.top_spacer_px > 0 {
+                    #[allow(clippy::cast_precision_loss)]
+                    stacked.push(
+                        space::vertical()
+                            .height(Length::Fixed(window.top_spacer_px as f32))
+                            .into(),
+                    );
+                }
+                stacked.push(tbl);
+                if window.bottom_spacer_px > 0 {
+                    #[allow(clippy::cast_precision_loss)]
+                    stacked.push(
+                        space::vertical()
+                            .height(Length::Fixed(window.bottom_spacer_px as f32))
+                            .into(),
+                    );
+                }
+                let table_height = style
+                    .height
+                    .or_else(|| {
+                        node.attr("height").map(|_| {
+                            Length::Fixed(
+                                SafeAttributes::non_negative_f32(
+                                    &node.attributes,
+                                    "height",
+                                    320.0,
+                                    id,
+                                    &mut diags,
+                                )
+                                .max(60.0),
+                            )
+                        })
+                    })
+                    .unwrap_or(Length::Fixed(320.0));
+                (
+                    scrollable(column(stacked).width(Length::Fill))
+                        .id(widget_id_for_node(id))
+                        .width(style.width.unwrap_or(Length::Fill))
+                        .height(table_height)
+                        .on_scroll(move |vp| scroll_viewport_to_msg(id, vp))
+                        .into(),
+                    None,
+                    ConsumedBoxStyle { width: true, height: true, ..ConsumedBoxStyle::default() },
+                )
+            } else {
+                (tbl, None, ConsumedBoxStyle::default())
+            }
         }
         "TableColumn" | "TableRow" | "TableCell" => {
             let t = env.tree.text_content(id);
             (text(t.clone()).size(13).into(), Some(t), ConsumedBoxStyle::default())
         }
         "PaneGrid" => {
-            let visible_child_ids: Vec<FyreNodeId> = node
-                .child_ids
-                .iter()
-                .copied()
-                .filter(|&cid| {
-                    env.tree.node(cid).is_some_and(|c| {
-                        c.attr("template").is_none()
-                            && !(c.kind == FyreNodeKind::Text && c.text_value.trim().is_empty())
-                    })
-                })
-                .collect();
+            let (pane_titles, child_count) = match plan {
+                BuiltinPlan::PaneGrid { pane_titles, child_count } => (pane_titles, child_count),
+                _ => (Vec::new(), 0),
+            };
+            let kids = split_last(results, child_count);
             if let Some(pg_state) = env.state.pane_grids.get(&id) {
+                let slots: RefCell<Vec<Option<Element<'a, FyreMessage>>>> =
+                    RefCell::new(kids.into_iter().map(Some).collect());
                 let pg = pane_grid(pg_state, move |_pane, &pane_idx, _is_maximized| {
-                    let (title, body_el): (String, Element<'a, FyreMessage>) =
-                        if let Some(&cid) = visible_child_ids.get(pane_idx) {
-                            let title = env
-                                .tree
-                                .node(cid)
-                                .and_then(|c| c.attr("title"))
-                                .map(str::to_owned)
-                                .unwrap_or_else(|| format!("Pane {}", pane_idx + 1));
-                            (title, render_node(env, cid, depth + 1))
-                        } else {
-                            (
-                                format!("Pane {}", pane_idx + 1),
-                                text(format!("Pane {}", pane_idx + 1)).size(13).into(),
-                            )
-                        };
+                    let title = pane_titles
+                        .get(pane_idx)
+                        .cloned()
+                        .unwrap_or_else(|| format!("Pane {}", pane_idx + 1));
+                    let body_el = slots
+                        .borrow_mut()
+                        .get_mut(pane_idx)
+                        .and_then(Option::take)
+                        .unwrap_or_else(|| text(format!("Pane {}", pane_idx + 1)).size(13).into());
                     let title_bar = pane_grid::TitleBar::new(
                         text(title)
                             .size(12)
@@ -2048,17 +3237,24 @@ fn render_builtin_widget<'a, T: NodeTreeView>(
                     ConsumedBoxStyle { height: style.height.is_some(), ..ConsumedBoxStyle::default() },
                 )
             } else {
-                let kids = render_visible_children(env, node, depth + 1);
                 (row(kids).spacing(8).width(Length::Fill).into(), None, ConsumedBoxStyle::default())
             }
         }
         "PhaseAnimator" | "KeyframeAnimator" => {
-            let kids = render_visible_children(env, node, depth + 1);
+            let count = match plan {
+                BuiltinPlan::VisibleChildren { count } => count,
+                _ => 0,
+            };
+            let kids = split_last(results, count);
             let is_keyframe = tag == "KeyframeAnimator";
             let phases: Vec<&str> = node
                 .attr("phases")
                 .or_else(|| node.attr("keyframes"))
-                .unwrap_or(if is_keyframe { "0ms,150ms,300ms" } else { "Idle,Expanding,Glow,Settled" })
+                .unwrap_or(if is_keyframe {
+                    "0ms,150ms,300ms"
+                } else {
+                    "Idle,Expanding,Glow,Settled"
+                })
                 .split(',')
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -2128,7 +3324,11 @@ fn render_builtin_widget<'a, T: NodeTreeView>(
             (col.width(Length::Fill).into(), Some(motion_note), ConsumedBoxStyle::default())
         }
         _ => {
-            let kids = render_visible_children(env, node, depth + 1);
+            let count = match plan {
+                BuiltinPlan::VisibleChildren { count } => count,
+                _ => 0,
+            };
+            let kids = split_last(results, count);
             (column(kids).spacing(6).into(), None, ConsumedBoxStyle::default())
         }
     };
@@ -2137,173 +3337,150 @@ fn render_builtin_widget<'a, T: NodeTreeView>(
     result
 }
 
+fn scroll_viewport_to_msg(id: FyreNodeId, vp: scrollable::Viewport) -> FyreMessage {
+    let off = vp.absolute_offset();
+    let b = vp.bounds();
+    let cb = vp.content_bounds();
+    FyreMessage::Scrolled(
+        id,
+        FyreScrollMetrics {
+            offset_x: f64::from(off.x),
+            offset_y: f64::from(off.y),
+            content_width: f64::from(cb.width),
+            content_height: f64::from(cb.height),
+            viewport_width: f64::from(b.width),
+            viewport_height: f64::from(b.height),
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn wrap_with_style_and_probe<'a, T: NodeTreeView>(
     env: &RenderEnv<'a, T>,
     node: &'a FyreNode,
     style: &IcedComputedStyle,
+    aria: Option<&FyreAriaMetadata>,
     consumed: ConsumedBoxStyle,
     mut element: Element<'a, FyreMessage>,
     rendered_text: Option<String>,
+    overlay_el: Option<Element<'a, FyreMessage>>,
+    sheet_el: Option<Element<'a, FyreMessage>>,
+    cover_el: Option<Element<'a, FyreMessage>>,
     depth: usize,
 ) -> Element<'a, FyreMessage> {
     let palette = ThemePalette::for_mode(env.state.dark_theme);
     let opacity = style.opacity.unwrap_or(1.0).clamp(0.0, 1.0);
 
-    // Handle `.searchable($binding)` modifier.
-    if let Some(ref binding) = style.searchable_binding {
-        let current_val = node.attr(binding).unwrap_or("");
+    // Strictly unidirectional `.searchable(text)` modifier -> emits upward `CustomEvent("input")`.
+    if let Some(ref current_val) = style.searchable_text {
         let nid = node.id;
-        let bind_name = binding.clone();
         let search_input = text_input("Search...", current_val)
             .padding(8)
-            .on_input(move |val| FyreMessage::AttributeMutation {
-                node_id: nid,
-                name: bind_name.clone(),
-                value: Some(val),
-                event_name: format!("{bind_name}Changed"),
+            .on_input(move |val| {
+                let mut detail = String::from("{\"value\":");
+                write_json_string(&mut detail, &val);
+                detail.push('}');
+                FyreMessage::CustomEvent {
+                    node_id: nid,
+                    name: "input".to_owned(),
+                    detail_json: Some(detail),
+                }
             });
         element = column![search_input, element].spacing(8).width(Length::Fill).into();
     }
 
-    // Handle `:slotName` overlay modifier (`FYRE-TAG-003` when referenced slot is missing).
-    if let Some(ref slot_name) = style.overlay_slot {
-        if let Some(slot_id) = env.tree.find_slot_child(node.id, slot_name) {
-            let overlay_el = render_node(env, slot_id, depth + 1);
-            element = stack![element, overlay_el].into();
-        } else {
-            env.push_diag(
-                FyreDiagnostic::warning(
-                    diag_codes::TAG_CONTEXT,
-                    format!(
-                        "Modifier overlay(:{slot_name}) referenced missing template=\"{slot_name}\" child on <{}>",
-                        node.tag_name
-                    ),
-                )
-                .with_node(node.id),
-            );
-        }
+    // Handle `:slotName` overlay modifier.
+    if let Some(ov) = overlay_el {
+        element = stack![element, ov].into();
     }
 
-    // Handle `.sheet($binding, :slot)` and `.full_screen_cover($binding, :slot)` modifiers.
-    if let Some((ref binding, ref slot_opt)) = style.sheet_binding {
-        let presented = SafeAttributes::explicit_bool(&node.attributes, binding, false);
-        if presented {
-            let slot_name = slot_opt.as_deref().unwrap_or("sheet");
-            if let Some(slot_id) = env.tree.find_slot_child(node.id, slot_name) {
-                let sheet_body = render_node(env, slot_id, depth + 1);
-                let nid = node.id;
-                let bind_name = binding.clone();
-                let sheet_card = container(
-                    column![
-                        row![
-                            text("Sheet").size(13).color(palette.text_primary),
-                            space::horizontal(),
-                            button(text("Dismiss").size(12))
-                                .padding(Padding::from([4, 10]))
-                                .style(button::secondary)
-                                .on_press(FyreMessage::AttributeMutation {
-                                    node_id: nid,
-                                    name: bind_name.clone(),
-                                    value: Some("false".to_owned()),
-                                    event_name: format!("{bind_name}Changed"),
-                                }),
-                        ]
-                        .align_y(Alignment::Center),
-                        rule::horizontal(1),
-                        sheet_body,
-                    ]
-                    .spacing(10),
-                )
-                .max_width(560.0)
-                .padding(16)
-                .style(move |_| container::Style {
-                    background: Some(Background::Color(palette.surface_elevated)),
-                    border: Border { color: palette.border, width: 1.0, radius: 14.0.into() },
-                    ..Default::default()
-                });
-                let scrim = container(sheet_card)
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .center_x(Length::Fill)
-                    .center_y(Length::Fill)
-                    .padding(24)
-                    .style(|_| container::Style {
-                        background: Some(Background::Color(Color::from_rgba8(2, 6, 23, 0.58))),
-                        ..Default::default()
-                    });
-                element = stack![element, scrim].into();
-            } else {
-                env.push_diag(
-                    FyreDiagnostic::warning(
-                        diag_codes::TAG_CONTEXT,
-                        format!(
-                            "Modifier sheet(${binding}, :{slot_name}) referenced missing template=\"{slot_name}\" child on <{}>",
-                            node.tag_name
-                        ),
-                    )
-                    .with_node(node.id),
-                );
-            }
-        }
+    // Strictly unidirectional `.sheet(isPresented, :slot)` -> Dismiss emits upward `CustomEvent("dismiss")`.
+    if let Some(sheet_body) = sheet_el {
+        let nid = node.id;
+        let sheet_card = container(
+            column![
+                row![
+                    text("Sheet").size(13).color(palette.text_primary),
+                    space::horizontal(),
+                    button(text("Dismiss").size(12))
+                        .padding(Padding::from([4, 10]))
+                        .style(button::secondary)
+                        .on_press(FyreMessage::CustomEvent {
+                            node_id: nid,
+                            name: "dismiss".to_owned(),
+                            detail_json: Some("{\"presentation\":\"sheet\"}".to_owned()),
+                        }),
+                ]
+                .align_y(Alignment::Center),
+                rule::horizontal(1),
+                sheet_body,
+            ]
+            .spacing(10),
+        )
+        .max_width(560.0)
+        .padding(16)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(palette.surface_elevated)),
+            border: Border { color: palette.border, width: 1.0, radius: 14.0.into() },
+            ..Default::default()
+        });
+        let scrim = container(sheet_card)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .padding(24)
+            .style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgba8(2, 6, 23, 0.58))),
+                ..Default::default()
+            });
+        element = stack![element, scrim].into();
     }
 
-    if let Some((ref binding, ref slot_opt)) = style.full_screen_cover_binding {
-        let presented = SafeAttributes::explicit_bool(&node.attributes, binding, false);
-        if presented {
-            let slot_name = slot_opt.as_deref().unwrap_or("cover");
-            if let Some(slot_id) = env.tree.find_slot_child(node.id, slot_name) {
-                let cover_body = render_node(env, slot_id, depth + 1);
-                let nid = node.id;
-                let bind_name = binding.clone();
-                let cover = container(
-                    column![
-                        row![
-                            text("Full-Screen Cover").size(14).color(palette.text_primary),
-                            space::horizontal(),
-                            button(text("Dismiss").size(12))
-                                .padding(Padding::from([4, 10]))
-                                .style(button::secondary)
-                                .on_press(FyreMessage::AttributeMutation {
-                                    node_id: nid,
-                                    name: bind_name.clone(),
-                                    value: Some("false".to_owned()),
-                                    event_name: format!("{bind_name}Changed"),
-                                }),
-                        ]
-                        .align_y(Alignment::Center),
-                        rule::horizontal(1),
-                        cover_body,
-                    ]
-                    .spacing(12)
-                    .width(Length::Fill)
-                    .height(Length::Fill),
-                )
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .padding(20)
-                .style(move |_| container::Style {
-                    background: Some(Background::Color(palette.surface_elevated)),
-                    ..Default::default()
-                });
-                element = stack![element, cover].into();
-            } else {
-                env.push_diag(
-                    FyreDiagnostic::warning(
-                        diag_codes::TAG_CONTEXT,
-                        format!(
-                            "Modifier full_screen_cover(${binding}, :{slot_name}) referenced missing template=\"{slot_name}\" child on <{}>",
-                            node.tag_name
-                        ),
-                    )
-                    .with_node(node.id),
-                );
-            }
-        }
+    // Strictly unidirectional `.full_screen_cover(isPresented, :slot)` -> Dismiss emits upward `CustomEvent("dismiss")`.
+    if let Some(cover_body) = cover_el {
+        let nid = node.id;
+        let cover = container(
+            column![
+                row![
+                    text("Full-Screen Cover").size(14).color(palette.text_primary),
+                    space::horizontal(),
+                    button(text("Dismiss").size(12))
+                        .padding(Padding::from([4, 10]))
+                        .style(button::secondary)
+                        .on_press(FyreMessage::CustomEvent {
+                            node_id: nid,
+                            name: "dismiss".to_owned(),
+                            detail_json: Some("{\"presentation\":\"fullScreenCover\"}".to_owned()),
+                        }),
+                ]
+                .align_y(Alignment::Center),
+                rule::horizontal(1),
+                cover_body,
+            ]
+            .spacing(12)
+            .width(Length::Fill)
+            .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(20)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(palette.surface_elevated)),
+            ..Default::default()
+        });
+        element = stack![element, cover].into();
     }
 
-    // Apply tooltip modifier if specified.
-    if let Some(ref tip) = style.tooltip_text {
-        let tip_el = container(text(tip.clone()).size(12).color(Color::WHITE))
+    // Apply explicit tooltip modifier or accessible `aria-description` tooltip fallback.
+    let tip_source = style
+        .tooltip_text
+        .as_deref()
+        .or_else(|| aria.and_then(|a| a.description.as_deref()));
+    if let Some(tip) = tip_source
+        && depth < MAX_ICED_WIDGET_NESTING
+    {
+        let tip_el = container(text(tip.to_owned()).size(12).color(Color::WHITE))
             .padding(Padding::from([4, 8]))
             .style(|_| container::Style {
                 background: Some(Background::Color(Color::from_rgb8(15, 23, 42))),
@@ -2337,7 +3514,7 @@ fn wrap_with_style_and_probe<'a, T: NodeTreeView>(
         || style.clip
         || (!consumed.background && style.opacity.is_some());
 
-    if needs_container {
+    if needs_container && depth < MAX_ICED_WIDGET_NESTING {
         let mut box_el = container(element);
         if apply_padding
             && let Some(pad) = style.padding
@@ -2381,7 +3558,8 @@ fn wrap_with_style_and_probe<'a, T: NodeTreeView>(
             Color::TRANSPARENT
         };
         let radius = if apply_border { style.border_radius.unwrap_or(0.0) } else { 0.0 };
-        let mut shadow = if apply_shadow { style.shadow.unwrap_or_default() } else { Default::default() };
+        let mut shadow =
+            if apply_shadow { style.shadow.unwrap_or_default() } else { Default::default() };
         shadow.color = apply_opacity(shadow.color, opacity);
         let text_col = if !consumed.background {
             style.color.map(|c| apply_opacity(c, opacity))
@@ -2401,7 +3579,9 @@ fn wrap_with_style_and_probe<'a, T: NodeTreeView>(
     }
 
     // Apply `.min_width(...)` / `.min_height(...)` constraint wrapper when requested.
-    if style.min_width.is_some() || style.min_height.is_some() {
+    if (style.min_width.is_some() || style.min_height.is_some())
+        && depth < MAX_ICED_WIDGET_NESTING
+    {
         element = Element::new(MinSizeBox {
             content: element,
             min_width: style.min_width.unwrap_or(0.0),
@@ -2428,15 +3608,20 @@ fn wrap_with_style_and_probe<'a, T: NodeTreeView>(
         element = ma.into();
     }
 
-    // Attach live GeometryProbe reporting measured screen-space frames into `GeometrySnapshot`.
-    let z = env.next_z();
-    Element::new(GeometryProbe {
-        content: element,
-        node_id: node.id,
-        z_order: z,
-        rendered_text,
-        geometry: Arc::clone(&env.geometry),
-    })
+    // Attach live GeometryProbe reporting measured screen-space frames into `GeometrySnapshot`
+    // while keeping widget nesting strictly bounded for ultra-deep 2,000+ trees.
+    if depth < MAX_ICED_WIDGET_NESTING {
+        let z = env.next_z();
+        Element::new(GeometryProbe {
+            content: element,
+            node_id: node.id,
+            z_order: z,
+            rendered_text,
+            geometry: Arc::clone(&env.geometry),
+        })
+    } else {
+        element
+    }
 }
 
 fn apply_opacity(mut color: Color, opacity: f32) -> Color {
@@ -2642,7 +3827,6 @@ impl FyreShapeCanvas<'_> {
                 }
             }
             "Canvas" if self.mode == "chart" => {
-                // Draw subtle horizontal baseline & guide lines.
                 let guide = canvas::Stroke::default()
                     .with_color(apply_opacity(self.grid_color, 0.55))
                     .with_width(1.0);
@@ -2825,7 +4009,6 @@ impl canvas::Program<FyreMessage> for FyreAnimatorCanvas {
             1.0f32
         } else if self.is_keyframe {
             let raw = ((self.tick % 90) as f32) / 90.0;
-            // Smooth ease-in-out bounce progression across keyframes.
             let eased = 0.5 - 0.5 * (raw * std::f32::consts::PI * 2.0).cos();
             eased.clamp(0.0, 1.0)
         } else {
@@ -3032,8 +4215,6 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for GeometryProbe<'_, Messa
         renderer: &iced::Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
-        // Do NOT write parent-local (0, 0) bounds here; screen-space viewport bounds are
-        // recorded accurately during `draw()` once ancestor translations have been applied.
         self.content
             .as_widget_mut()
             .layout(&mut tree.children[0], renderer, limits)
@@ -3105,7 +4286,12 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for GeometryProbe<'_, Messa
         if b.width.is_finite() && b.height.is_finite() && b.width > 0.0 && b.height > 0.0 {
             self.geometry.update_node(
                 self.node_id,
-                FyreRect::new(f64::from(b.x), f64::from(b.y), f64::from(b.width), f64::from(b.height)),
+                FyreRect::new(
+                    f64::from(b.x),
+                    f64::from(b.y),
+                    f64::from(b.width),
+                    f64::from(b.height),
+                ),
                 true,
                 self.z_order,
                 None,

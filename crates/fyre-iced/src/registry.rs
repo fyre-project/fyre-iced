@@ -1,20 +1,20 @@
 //! Immutable boot-time [`FyreElementRegistry`] (`SPEC.md` §3.5 & §7).
 //!
-//! Registers 55+ exact PascalCase built-in Iced UI elements, accepts PascalCase `<Link>` &
-//! `<Title>`, strictly rejects the 8 exact lowercase reserved VML envelope tags (`FYRE-TAG-003`),
-//! provides O(1) exact lookup + O(1) ASCII case-insensitive suggestion (`FYRE-TAG-002`),
-//! supports custom views (with `catch_unwind` + `Result` fault isolation -> `FYRE-VIEW-001`),
-//! custom modifiers, native RPC functions, and capabilities, and freezes once at `engine.start()`.
+//! Registers 70+ exact PascalCase built-in Iced UI elements (including `<Link>`, `<Title>`,
+//! `<LazyVStack>`), strictly rejects the 9 exact lowercase reserved VML envelope tags
+//! (`FYRE-TAG-004`), provides O(1) exact lookup + O(1) ASCII case-insensitive suggestion
+//! (`FYRE-TAG-002`), supports custom views (with `catch_unwind` + `Result` fault isolation ->
+//! `FYRE-VIEW-001`), custom modifiers, native RPC functions, and capabilities, and freezes once
+//! at `engine.start()`.
 
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use fyre_bridge::{
-    FYRE_DIALECT, FyreCapabilityProvider, FyreControlStateSchema, FyreDiagnostic,
-    FyreDialectCapabilities, FyreDialectManifest, FyreElementDefinitionSpec, FyreNodeId,
-    FyreTabId, NativeFunctionHookFn, VML_MEDIA_TYPE, VSS_MEDIA_TYPE, diag_codes,
-    validate_dialect_tag_name,
+    FyreCapabilityProvider, FyreControlStateSchema, FyreDiagnostic, FyreDialectCapabilities,
+    FyreDialectManifest, FyreElementDefinitionSpec, FyreNodeId, FyreTabId, NativeFunctionHookFn,
+    diag_codes, validate_dialect_tag_name,
 };
 use iced::Element;
 
@@ -24,6 +24,7 @@ use crate::store::FyreNode;
 use crate::style::{
     CustomModifierHandler, IcedComputedStyle, IcedStyleRegistry, ModifierContext,
 };
+use crate::{FYRE_DIALECT, VML_MEDIA_TYPE, VSS_MEDIA_TYPE};
 
 /// Context passed to custom view builders registered via [`FyreElementRegistry::register_view`].
 pub struct CustomViewContext<'a> {
@@ -92,7 +93,7 @@ impl Default for FyreElementRegistry {
 }
 
 impl FyreElementRegistry {
-    /// Creates a registry pre-populated with all 55+ built-in PascalCase Iced elements.
+    /// Creates a registry pre-populated with all 70+ built-in PascalCase Iced elements.
     #[must_use]
     pub fn with_builtins() -> Self {
         let mut reg = Self {
@@ -139,7 +140,7 @@ impl FyreElementRegistry {
     ) -> Result<(), Box<FyreDiagnostic>> {
         self.ensure_mutable("register_view")?;
         let tag = tag_name.into();
-        validate_dialect_tag_name(&tag)?;
+        validate_dialect_tag_name(&tag).map_err(Box::new)?;
         let mut full_spec = spec.unwrap_or_default();
         full_spec.tag_name = tag;
         self.insert_element_spec(full_spec, RegisteredViewKind::Custom(builder))
@@ -155,7 +156,7 @@ impl FyreElementRegistry {
     ) -> Result<(), Box<FyreDiagnostic>> {
         self.ensure_mutable("register_throwing_view")?;
         let tag = tag_name.into();
-        validate_dialect_tag_name(&tag)?;
+        validate_dialect_tag_name(&tag).map_err(Box::new)?;
         let mut full_spec = spec.unwrap_or_default();
         full_spec.tag_name = tag;
         self.insert_element_spec(full_spec, RegisteredViewKind::ThrowingCustom(builder))
@@ -265,7 +266,9 @@ impl FyreElementRegistry {
                     .with_node(node_id))),
                     Err(_) => Some(Err(FyreDiagnostic::error(
                         diag_codes::VIEW_FAULT,
-                        format!("Throwing view <{tag_name}> panicked during render; isolated safely"),
+                        format!(
+                            "Throwing view <{tag_name}> panicked during render; isolated safely"
+                        ),
                     )
                     .with_node(node_id))),
                 }
@@ -331,7 +334,7 @@ impl FyreElementRegistry {
     /// Builds [`FyreDialectCapabilities`] wired to our lock-free `supports_probe` callback.
     #[must_use]
     pub fn build_dialect_capabilities(&self) -> FyreDialectCapabilities {
-        let mut caps = FyreDialectCapabilities::iced_default();
+        let mut caps = FyreDialectCapabilities::empty(FYRE_DIALECT);
         for tag in self.elements.keys() {
             caps.supported_elements.insert(tag.clone());
         }
@@ -363,7 +366,7 @@ impl FyreElementRegistry {
         spec: FyreElementDefinitionSpec,
         kind: RegisteredViewKind,
     ) -> Result<(), Box<FyreDiagnostic>> {
-        validate_dialect_tag_name(&spec.tag_name)?;
+        validate_dialect_tag_name(&spec.tag_name).map_err(Box::new)?;
         let tag = spec.tag_name.clone();
         let lower = tag.to_ascii_lowercase();
         self.typo_index.entry(lower).or_insert_with(|| tag.clone());
@@ -400,8 +403,8 @@ fn spec(
     }
 }
 
-/// Complete catalog of 72 built-in exact PascalCase Iced elements (including all 45+ required tags
-/// plus PascalCase `<Link>` & `<Title>`).
+/// Complete catalog of 73 built-in exact PascalCase Iced elements (including `<Link>`, `<Title>`,
+/// and virtualized `<LazyVStack>`).
 #[must_use]
 pub fn builtin_iced_element_specs() -> Vec<FyreElementDefinitionSpec> {
     use FyreControlStateSchema as S;
@@ -409,6 +412,7 @@ pub fn builtin_iced_element_specs() -> Vec<FyreElementDefinitionSpec> {
         // Layout containers
         spec("Column", &["spacing", "padding", "align"], false, S::None, "", &[], false, &[]),
         spec("VStack", &["spacing", "padding", "align"], false, S::None, "", &[], false, &[]),
+        spec("LazyVStack", &["spacing", "padding", "height", "itemHeight"], false, S::None, "list", &[], false, &["scroll"]),
         spec("Row", &["spacing", "padding", "align", "wrap"], false, S::None, "", &[], false, &[]),
         spec("HStack", &["spacing", "padding", "align", "wrap"], false, S::None, "", &[], false, &[]),
         spec("Stack", &["align"], false, S::None, "", &[], false, &[]),
@@ -419,11 +423,11 @@ pub fn builtin_iced_element_specs() -> Vec<FyreElementDefinitionSpec> {
         spec("Section", &["header", "footer"], false, S::None, "region", &["header", "footer"], false, &[]),
         spec("Scrollable", &["direction", "id", "width", "height"], false, S::None, "", &[], false, &["scroll"]),
         spec("ScrollView", &["direction", "id", "width", "height"], false, S::None, "", &[], false, &["scroll"]),
-        spec("List", &["selection", "options", "height"], false, S::Selection, "list", &[], false, &["selectionChanged"]),
+        spec("List", &["selection", "options", "height", "itemHeight"], false, S::Selection, "list", &[], false, &["change", "scroll"]),
         spec("Grid", &["columns", "spacing", "aspectRatio"], false, S::None, "grid", &[], false, &[]),
         spec("Form", &["spacing"], false, S::None, "form", &[], false, &["submit"]),
         spec("DisclosureGroup", &["label", "isExpanded"], false, S::Checked, "group", &["label"], false, &["change"]),
-        spec("TabView", &["selection"], false, S::Selection, "tablist", &[], false, &["selectionChanged"]),
+        spec("TabView", &["selection"], false, S::Selection, "tablist", &[], false, &["change"]),
         spec("Tab", &["id", "label", "value"], false, S::None, "tab", &[], false, &["select"]),
         spec("NavigationStack", &["title"], false, S::None, "navigation", &[], false, &[]),
         spec("NavigationSplitView", &["sidebarWidth"], false, S::None, "navigation", &["sidebar", "detail"], false, &[]),
@@ -450,7 +454,7 @@ pub fn builtin_iced_element_specs() -> Vec<FyreElementDefinitionSpec> {
         spec("Checkbox", &["label", "checked", "disabled"], true, S::Checked, "checkbox", &[], false, &["change"]),
         spec("Toggler", &["label", "isOn", "checked", "disabled"], true, S::Checked, "switch", &[], false, &["change"]),
         spec("Toggle", &["label", "isOn", "checked", "disabled"], true, S::Checked, "switch", &[], false, &["change"]),
-        spec("Radio", &["label", "value", "selected", "checked", "group", "disabled"], true, S::Checked, "radio", &[], false, &["change"]),
+        spec("Radio", &["label", "value", "selected", "checked", "group", "disabled"], true, S::Selection, "radio", &[], false, &["change"]),
         spec("Slider", &["value", "min", "max", "step", "in", "disabled"], true, S::Numeric, "slider", &[], false, &["input", "change"]),
         spec("VerticalSlider", &["value", "min", "max", "step", "in", "disabled"], true, S::Numeric, "slider", &[], false, &["input", "change"]),
         spec("Stepper", &["label", "value", "min", "max", "step", "in", "disabled"], true, S::Numeric, "spinbutton", &[], false, &["change"]),
@@ -475,12 +479,12 @@ pub fn builtin_iced_element_specs() -> Vec<FyreElementDefinitionSpec> {
         spec("Image", &["src", "alt", "width", "height"], false, S::None, "img", &[], true, &[]),
         spec("AsyncImage", &["src", "alt", "width", "height"], false, S::None, "img", &["phase.empty", "phase.success", "phase.failure"], true, &["load", "error"]),
         spec("Svg", &["src", "data", "alt", "width", "height"], false, S::None, "img", &[], true, &[]),
-        spec("FontFace", &["family", "src", "weight", "style", "display", "data", "extension"], false, S::None, "none", &[], false, &["load", "error"]),
+        spec("FontFace", &["family", "src", "weight", "style", "display"], false, S::None, "none", &[], false, &["load", "error"]),
         spec("ContentUnavailableView", &["title", "description", "systemImage"], false, S::None, "status", &["actions"], false, &[]),
         // Advanced Iced Composable Widgets
         spec("KeyedColumn", &["spacing", "padding"], false, S::None, "list", &[], false, &[]),
         spec("PaneGrid", &["ratio"], false, S::None, "region", &[], false, &["resize"]),
-        spec("Table", &["columns", "selection"], false, S::Selection, "table", &[], false, &["select"]),
+        spec("Table", &["columns", "selection", "height", "rowHeight"], false, S::Selection, "table", &[], false, &["select", "scroll"]),
         spec("TableColumn", &["title", "width"], false, S::None, "columnheader", &[], false, &[]),
         spec("TableRow", &["value"], false, S::None, "row", &[], false, &[]),
         spec("TableCell", &[], false, S::None, "cell", &[], false, &[]),

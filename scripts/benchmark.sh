@@ -61,13 +61,13 @@ fi
 echo "==> 5. Debug-Only DevTools & Overlay Symbol Audit (SPEC.md §11.4 — nm)..."
 if command -v nm >/dev/null 2>&1; then
   for target_bin in "$BIN" "$STARTER"; do
-    if nm "$target_bin" 2>/dev/null | grep -E "FyreDiagnosticsOverlay|FyreNodeHighlightOverlay|DevToolsServer" >/dev/null; then
+    if nm "$target_bin" 2>/dev/null | grep -E "FyreDiagnosticsOverlay|FyreNodeHighlightOverlay|DevToolsServer|DevToolsSecurityGuard|devtools_guard|start_devtools" >/dev/null; then
       echo "ERROR: Debug-only DevTools/overlay symbols leaked into Release binary $target_bin!" >&2
-      nm "$target_bin" | grep -E "FyreDiagnosticsOverlay|FyreNodeHighlightOverlay|DevToolsServer" >&2
+      nm "$target_bin" | grep -E "FyreDiagnosticsOverlay|FyreNodeHighlightOverlay|DevToolsServer|DevToolsSecurityGuard|devtools_guard|start_devtools" >&2
       exit 1
     fi
   done
-  echo "  [OK] nm: 0 DEBUG-only DevToolsServer / FyreDiagnosticsOverlay / FyreNodeHighlightOverlay symbols in Release binaries"
+  echo "  [OK] nm: 0 DEBUG-only DevTools / overlay / devtools_guard symbols in Release binaries"
 fi
 
 echo "==> ALL Release build, benchmark, privacy isolation, and symbol audits PASSED!"

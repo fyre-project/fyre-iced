@@ -21,7 +21,7 @@ pub const MAX_HISTORY_DELTA: i64 = 1024;
 pub struct NavigationStackEntry {
     pub url: String,
     pub title: Option<String>,
-    pub entry_index: i32,
+    pub entry_index: usize,
     pub entry_key: String,
     pub presentation_hint: FyrePresentationHint,
 }
@@ -354,10 +354,8 @@ impl NavigationCoordinator {
                             self.entries.iter().position(|e| e.entry_key == resolved_key)
                         {
                             self.current_index = Some(pos);
-                        } else if let Ok(idx) = usize::try_from(*entry_index)
-                            && idx < self.entries.len()
-                        {
-                            self.current_index = Some(idx);
+                        } else if *entry_index < self.entries.len() {
+                            self.current_index = Some(*entry_index);
                         }
                     }
                     FyreNavigationKind::Committed | FyreNavigationKind::SameDocumentPush => {
@@ -418,7 +416,7 @@ impl NavigationCoordinator {
         if self.popped_unmounted_keys.iter().any(|k| k == still_mounted_key) {
             self.popped_unmounted_keys.retain(|k| k != still_mounted_key);
             Some(FyreDiagnostic::warning(
-                diag_codes::NAV_STALE_MOUNT,
+                diag_codes::NAV_UNMOUNT_STALE,
                 format!("Popped destination '{still_mounted_key}' remained mounted after pop/dismiss"),
             ))
         } else {

@@ -1,11 +1,14 @@
 //! Elm-architecture Iced message enum ([`FyreMessage`]) and lifecycle rendering context.
+//!
+//! Strictly unidirectional (`SPEC.md` §4.2): interactive controls dispatch upward `EditControl`
+//! or `CustomEvent` intents only — local client-side DOM writeback messages are prohibited.
 
 use fyre_bridge::{FyreDialogResponse, FyreFontFacePayload, FyreNodeId, FyreScrollMetrics, FyreTabId};
 use iced::widget::{pane_grid, text_editor};
 
 use crate::media::AsyncImagePhase;
 
-/// Context injected when rendering VML 2.0 §5 `<head>` lifecycle templates
+/// Context injected when rendering VML 2.1 §5 `<head>` lifecycle templates
 /// (`<Text context="errorMessage|statusCode|failedURL">`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FyreLifecycleContext {
@@ -61,20 +64,13 @@ pub enum FyreMessage {
     DialogPromptDraftChanged(String),
     /// Zero-JS declarative lifecycle button (`action="retry|reload|back"`).
     LifecycleAction(String),
-    /// Emit a validated `CustomEvent`.
+    /// Emit a validated upward `CustomEvent` (e.g., `"dismiss"`, `"change"`, `"input"`).
     CustomEvent { node_id: FyreNodeId, name: String, detail_json: Option<String> },
-    /// Two-way `$binding` attribute mutation.
-    AttributeMutation {
-        node_id: FyreNodeId,
-        name: String,
-        value: Option<String>,
-        event_name: String,
-    },
     /// Animated frame tick (for `<PhaseAnimator>` / `<KeyframeAnimator>` / indeterminate progress / chart).
     AnimationTick,
     /// Manual phase step button trigger (advances immediately by one full phase).
     AnimationStep,
-    /// Live window resize notification -> updates viewport, client profile, and `@media` queries.
+    /// Live window resize notification -> updates viewport, CSS env, client profile, and `@media` queries.
     WindowResized { width: f32, height: f32 },
     /// Result of non-blocking `FyreFontResourceFetcher` download -> validates & loads into Iced.
     FontFetched {
@@ -87,7 +83,7 @@ pub enum FyreMessage {
     /// Result of non-blocking `FyreImageResourceFetcher` download.
     ImageLoaded(String, AsyncImagePhase),
     /// Toggle debug-only diagnostics overlay drawer (compiled only in debug).
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, not(doctest)))]
     ToggleDebugDiagnosticsOverlay,
     /// Explicit no-op message.
     NoOp,

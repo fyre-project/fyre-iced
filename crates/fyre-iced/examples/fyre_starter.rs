@@ -13,10 +13,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fyre_bridge::{
-    FyreClientProfile, FyreHost, FyreNodeId, LocalVmlMockHost, RenderOp, VSS_MEDIA_TYPE,
-    crane_mock_version,
+    FyreClientProfile, FyreHost, FyreNodeId, LocalVmlMockHost, RenderOp, crane_mock_version,
 };
-use fyre_iced::{FyreEngine, FyreMessage};
+use fyre_iced::{FyreEngine, FyreMessage, IcedProfilePresets, VSS_MEDIA_TYPE};
 use iced::widget::{container, text};
 use iced::{Background, Border, Color, Element, Padding, Subscription, Task, Theme};
 

@@ -410,7 +410,7 @@ pub fn run_release_benchmark() -> BenchmarkReport {
             sequence: 1,
             timestamp_ns: 0,
             style_table: Vec::new(),
-            ops: vec![RenderOp::ResetDocument { root }],
+            ops: vec![RenderOp::ReplaceRoot { root }],
             diagnostics: Vec::new(),
         },
         None,
@@ -445,10 +445,10 @@ pub fn run_release_benchmark() -> BenchmarkReport {
         sequence: 1,
         timestamp_ns: 0,
         style_table: Vec::new(),
-        ops: vec![RenderOp::ResetDocument { root: deep }],
+        ops: vec![RenderOp::ReplaceRoot { root: deep }],
         diagnostics: Vec::new(),
     };
-    let wire = encode_render_commit(&deep_commit).expect("2000-depth encode");
+    let wire = encode_render_commit(&deep_commit);
     let decoded = decode_render_commit(&wire).expect("2000-depth decode");
     let mut deep_store = FyreNodeStore::new();
     let res = deep_store.apply_commit(&decoded, None);

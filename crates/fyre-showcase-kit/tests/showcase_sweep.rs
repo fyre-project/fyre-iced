@@ -1,7 +1,7 @@
 //! Conformance Test Category 9: 16-Route Zero-Diagnostic Showcase Sweep + Honest Interactive Flows.
 
 use fyre_bridge::{
-    FyreColorScheme, FyreControlState, FyreDesktopTarget, FyreDialogResponse, FyreHost, FyreNodeId,
+    FyreColorScheme, FyreControlState, FyreDialogResponse, FyreHost, FyreNodeId, FyreTarget,
 };
 use fyre_iced::{FyreMessage, is_radio_selected};
 use fyre_showcase_kit::{
@@ -48,7 +48,7 @@ fn showcase_interactive_counter_accept_negotiation_and_clipboard() {
         .and_then(|s| s.store.find_by_attr_id("preset-macos"))
         .expect("preset-macos button");
     let _ = ctrl.handle_fyre_message(FyreMessage::Activate(mac_btn));
-    assert_eq!(ctrl.engine.host().client_profile().target, FyreDesktopTarget::Macos);
+    assert_eq!(ctrl.engine.host().client_profile().target, FyreTarget::Macos);
     assert!(ctrl.active_vml.contains("target=macos"));
 
     let scheme_before = ctrl.engine.host().client_profile().color_scheme;
@@ -141,7 +141,7 @@ fn showcase_interactive_forms_text_editor_radio_combobox_slider_and_echo() {
             text_editor::Action::Edit(text_editor::Edit::Insert(ch)),
         ));
     }
-    let rev_before_move = ctrl.engine.tab(tab).unwrap().store.node(notes_id).unwrap().revision;
+    let rev_before_move = ctrl.engine.tab(tab).unwrap().store.node_revision(notes_id);
     let _ = ctrl.handle_fyre_message(FyreMessage::TextEditorAction(
         notes_id,
         text_editor::Action::Move(text_editor::Motion::Left),
@@ -151,7 +151,7 @@ fn showcase_interactive_forms_text_editor_radio_combobox_slider_and_echo() {
         let (_, content) = session.render_state.text_editors.get(&notes_id).unwrap();
         assert_eq!(content.text(), "hello");
         assert_eq!(content.cursor().position.column, 4);
-        assert_eq!(session.store.node(notes_id).unwrap().revision, rev_before_move);
+        assert_eq!(session.store.node_revision(notes_id), rev_before_move);
     }
 }
 

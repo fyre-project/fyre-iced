@@ -29,7 +29,7 @@ pub const SHOWCASE_ROUTES: &[ShowcaseRoute] = &[
     ShowcaseRoute {
         index: 3,
         path: "/vss",
-        title: "View Style Sheets (VSS 1.0)",
+        title: "View Style Sheets (VSS 1.1)",
         subtitle: "@layer, @media, @supports, &, var(), attr(), reset;",
         expects_diagnostics: false,
     },

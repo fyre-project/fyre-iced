@@ -1,6 +1,9 @@
 //! Zero-dependency native Iced `ModifierParser`, 512-entry generation-invalidated LRU cache,
 //! DoS security caps (`FYRE-MOD-004`), VSS §11 context-specific partitioning (`FYRE-MOD-003`),
-//! LIFO custom modifier registry, and lock-free `@supports` signature probe (`SPEC.md` §6).
+//! LIFO custom modifier registry, one-way `attr(name [type(<type>)][, fallback])` resolution,
+//! and lock-free `@supports` signature probe (`SPEC.md` §6 & §7.4).
+//!
+//! Strictly unidirectional: two-way `$binding` syntax is rejected with `FYRE-MOD-004`.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -47,7 +50,7 @@ impl ModifierContext {
     }
 }
 
-/// Parsed modifier argument AST value.
+/// Parsed modifier argument AST value (strictly unidirectional; zero two-way binding nodes).
 #[derive(Debug, Clone, PartialEq)]
 pub enum ModifierArg {
     Number(f64),
@@ -56,11 +59,21 @@ pub enum ModifierArg {
     Color(Color),
     Ident(String),
     DotMember(String),
-    Binding(String),
     Slot(String),
-    Named { key: String, value: Box<Self> },
-    Call { name: String, args: Vec<Self> },
-    AttrLookup { name: String, fallback: Option<String> },
+    Named {
+        key: String,
+        value: Box<Self>,
+    },
+    Call {
+        name: String,
+        args: Vec<Self>,
+    },
+    /// One-way dynamic attribute lookup (`attr(name [type(<type>)][, fallback])`, `SPEC.md` §7.4).
+    AttrLookup {
+        name: String,
+        value_type: Option<String>,
+        fallback: Option<String>,
+    },
 }
 
 /// Single parsed native modifier invocation (e.g., `padding(16)` or `border_color(#38bdf8)`).
@@ -118,9 +131,12 @@ pub struct IcedComputedStyle {
     pub on_hover_event: Option<String>,
     pub overlay_slot: Option<String>,
     pub tooltip_text: Option<String>,
-    pub sheet_binding: Option<(String, Option<String>)>,
-    pub full_screen_cover_binding: Option<(String, Option<String>)>,
-    pub searchable_binding: Option<String>,
+    /// One-way sheet presentation state `(is_presented, optional_slot_name)`.
+    pub sheet_presentation: Option<(bool, Option<String>)>,
+    /// One-way full-screen cover presentation state `(is_presented, optional_slot_name)`.
+    pub full_screen_cover_presentation: Option<(bool, Option<String>)>,
+    /// One-way searchable bar initial/authoritative text value.
+    pub searchable_text: Option<String>,
     pub custom_flags: BTreeMap<String, String>,
 }
 
@@ -260,7 +276,8 @@ impl IcedStyleRegistry {
     /// Returns all supported built-in and custom modifier names (for `DialectManifest`).
     #[must_use]
     pub fn supported_modifier_names(&self) -> Vec<String> {
-        let mut names: Vec<String> = BUILTIN_MODIFIER_NAMES.iter().copied().map(str::to_owned).collect();
+        let mut names: Vec<String> =
+            BUILTIN_MODIFIER_NAMES.iter().copied().map(str::to_owned).collect();
         if let Ok(map) = self.custom_modifiers.read() {
             for k in map.keys() {
                 if !names.contains(k) {
@@ -317,13 +334,15 @@ impl IcedStyleRegistry {
         }
         let custom_snapshot = self.custom_modifiers.try_read().ok();
         let mut scratch = IcedComputedStyle::default();
-        for call in &parsed.calls {
+        let empty_attrs = BTreeMap::new();
+        for raw_call in &parsed.calls {
+            let call = resolve_attr_args_for_probe(raw_call, &empty_attrs);
             let mut matched = false;
             if let Some(ref map) = custom_snapshot
                 && let Some(stack) = map.get(&call.name)
             {
                 for entry in stack.iter().rev() {
-                    if (entry.handler)(call, &mut scratch).is_ok() {
+                    if (entry.handler)(&call, &mut scratch).is_ok() {
                         matched = true;
                         break;
                     }
@@ -333,7 +352,7 @@ impl IcedStyleRegistry {
                 if builtin_modifier_context(&call.name).is_none() {
                     return false;
                 }
-                if apply_builtin_modifier(call, &mut scratch, None).is_err() {
+                if apply_builtin_modifier(&call, &mut scratch, None).is_err() {
                     return false;
                 }
             }
@@ -403,7 +422,7 @@ impl IcedStyleRegistry {
                 }
                 total_applied += 1;
 
-                // Evaluate dynamic `attr(...)` references against the same node's attributes.
+                // Evaluate one-way dynamic `attr(...)` references against the same node's attributes.
                 let resolved_call = resolve_attr_args(call, attrs);
 
                 // Check custom LIFO stack first.
@@ -497,7 +516,8 @@ impl IcedStyleRegistry {
                     } else {
                         saw_generic_view_in_stmt = true;
                     }
-                    if let Err(err) = apply_builtin_modifier(&resolved_call, &mut style, Some(attrs))
+                    if let Err(err) =
+                        apply_builtin_modifier(&resolved_call, &mut style, Some(attrs))
                     {
                         diags.push(
                             FyreDiagnostic::warning(diag_codes::MOD_INVALID_ARG, err)
@@ -538,7 +558,21 @@ fn resolve_attr_args(call: &ModifierCall, attrs: &BTreeMap<String, String>) -> M
     }
     ModifierCall {
         name: call.name.clone(),
-        args: call.args.iter().map(|a| expand_attr_arg(a, attrs)).collect(),
+        args: call.args.iter().map(|a| expand_attr_arg(a, attrs, false)).collect(),
+        ast_nodes: call.ast_nodes,
+    }
+}
+
+fn resolve_attr_args_for_probe(
+    call: &ModifierCall,
+    attrs: &BTreeMap<String, String>,
+) -> ModifierCall {
+    if !call.args.iter().any(arg_contains_attr) {
+        return call.clone();
+    }
+    ModifierCall {
+        name: call.name.clone(),
+        args: call.args.iter().map(|a| expand_attr_arg(a, attrs, true)).collect(),
         ast_nodes: call.ast_nodes,
     }
 }
@@ -552,24 +586,76 @@ fn arg_contains_attr(arg: &ModifierArg) -> bool {
     }
 }
 
-fn expand_attr_arg(arg: &ModifierArg, attrs: &BTreeMap<String, String>) -> ModifierArg {
+fn expand_attr_arg(
+    arg: &ModifierArg,
+    attrs: &BTreeMap<String, String>,
+    for_probe: bool,
+) -> ModifierArg {
     match arg {
-        ModifierArg::AttrLookup { name, fallback } => {
-            let raw = attrs
-                .get(name)
-                .map(String::as_str)
-                .or(fallback.as_deref())
-                .unwrap_or("");
-            parse_dynamic_scalar(raw)
+        ModifierArg::AttrLookup { name, value_type, fallback } => {
+            if let Some(raw) = attrs.get(name).map(String::as_str)
+                && let Some(typed) = parse_typed_scalar(raw, value_type.as_deref())
+            {
+                return typed;
+            }
+            if let Some(fb) = fallback.as_deref()
+                && let Some(typed) = parse_typed_scalar(fb, value_type.as_deref())
+            {
+                return typed;
+            }
+            if for_probe {
+                return probe_sentinel_for_type(value_type.as_deref());
+            }
+            parse_dynamic_scalar(fallback.as_deref().unwrap_or(""))
         }
-        ModifierArg::Named { key, value } => {
-            ModifierArg::Named { key: key.clone(), value: Box::new(expand_attr_arg(value, attrs)) }
-        }
+        ModifierArg::Named { key, value } => ModifierArg::Named {
+            key: key.clone(),
+            value: Box::new(expand_attr_arg(value, attrs, for_probe)),
+        },
         ModifierArg::Call { name, args } => ModifierArg::Call {
             name: name.clone(),
-            args: args.iter().map(|a| expand_attr_arg(a, attrs)).collect(),
+            args: args.iter().map(|a| expand_attr_arg(a, attrs, for_probe)).collect(),
         },
         other => other.clone(),
+    }
+}
+
+fn probe_sentinel_for_type(value_type: Option<&str>) -> ModifierArg {
+    match value_type.map(|t| t.trim().to_ascii_lowercase()).as_deref() {
+        Some("number" | "<number>" | "length" | "<length>" | "integer" | "<integer>") => {
+            ModifierArg::Number(1.0)
+        }
+        Some("color" | "<color>") => ModifierArg::Color(Color::WHITE),
+        Some("bool" | "boolean" | "<bool>" | "<boolean>") => ModifierArg::Bool(false),
+        _ => ModifierArg::String(String::new()),
+    }
+}
+
+fn parse_typed_scalar(raw: &str, value_type: Option<&str>) -> Option<ModifierArg> {
+    let t = raw.trim();
+    match value_type.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        None => Some(parse_dynamic_scalar(t)),
+        Some("string" | "<string>") => Some(ModifierArg::String(t.to_owned())),
+        Some("number" | "<number>" | "integer" | "<integer>") => {
+            let n = t.parse::<f64>().ok()?;
+            n.is_finite().then_some(ModifierArg::Number(n))
+        }
+        Some("length" | "<length>") => {
+            let stripped = t.strip_suffix("px").unwrap_or(t);
+            let n = stripped.parse::<f64>().ok()?;
+            n.is_finite().then_some(ModifierArg::Number(n))
+        }
+        Some("color" | "<color>") => parse_color(t).map(ModifierArg::Color),
+        Some("bool" | "boolean" | "<bool>" | "<boolean>") => {
+            if t.eq_ignore_ascii_case("true") {
+                Some(ModifierArg::Bool(true))
+            } else if t.eq_ignore_ascii_case("false") {
+                Some(ModifierArg::Bool(false))
+            } else {
+                None
+            }
+        }
+        _ => Some(parse_dynamic_scalar(t)),
     }
 }
 
@@ -946,25 +1032,46 @@ fn apply_builtin_modifier(
             style.tooltip_text = Some(txt);
         }
         "sheet" => {
-            let binding = extract_binding_arg(&call.args)
-                .ok_or_else(|| "sheet() requires $binding argument".to_owned())?;
+            let presented = extract_presentation_bool(&call.args, "sheet")?;
             let slot = extract_slot_arg(&call.args);
-            style.sheet_binding = Some((binding, slot));
+            style.sheet_presentation = Some((presented, slot));
         }
         "full_screen_cover" => {
-            let binding = extract_binding_arg(&call.args)
-                .ok_or_else(|| "full_screen_cover() requires $binding argument".to_owned())?;
+            let presented = extract_presentation_bool(&call.args, "full_screen_cover")?;
             let slot = extract_slot_arg(&call.args);
-            style.full_screen_cover_binding = Some((binding, slot));
+            style.full_screen_cover_presentation = Some((presented, slot));
         }
         "searchable" => {
-            let binding = extract_binding_arg(&call.args)
-                .ok_or_else(|| "searchable() requires $binding argument".to_owned())?;
-            style.searchable_binding = Some(binding);
+            let text = match call.args.first() {
+                None => String::new(),
+                Some(arg) => require_string_or_ident(Some(arg), "searchable")?,
+            };
+            style.searchable_text = Some(text);
         }
         other => return Err(format!("Unknown built-in modifier '{other}'")),
     }
     Ok(())
+}
+
+fn extract_presentation_bool(args: &[ModifierArg], name: &str) -> Result<bool, String> {
+    for a in args {
+        match a {
+            ModifierArg::Bool(b) => return Ok(*b),
+            ModifierArg::Named { key, value }
+                if matches!(key.as_str(), "isPresented" | "is_presented" | "open" | "presented") =>
+            {
+                return extract_bool(value, name);
+            }
+            ModifierArg::Slot(_) => {}
+            ModifierArg::Named { value, .. } if matches!(value.as_ref(), ModifierArg::Slot(_)) => {}
+            other => {
+                if let Ok(b) = extract_bool(other, name) {
+                    return Ok(b);
+                }
+            }
+        }
+    }
+    Err(format!("{name}() requires a one-way boolean argument (e.g., true, false, or attr(open, false))"))
 }
 
 fn parse_padding_args(args: &[ModifierArg]) -> Result<Padding, String> {
@@ -1053,6 +1160,15 @@ fn require_non_neg_f32(args: &[ModifierArg], idx: usize, name: &str) -> Result<f
 fn extract_bool(arg: &ModifierArg, name: &str) -> Result<bool, String> {
     match arg {
         ModifierArg::Bool(b) => Ok(*b),
+        ModifierArg::String(s) | ModifierArg::Ident(s) => {
+            if s.eq_ignore_ascii_case("true") {
+                Ok(true)
+            } else if s.eq_ignore_ascii_case("false") || s.is_empty() {
+                Ok(false)
+            } else {
+                Err(format!("{name}() expects a boolean"))
+            }
+        }
         ModifierArg::Named { value, .. } => extract_bool(value, name),
         _ => Err(format!("{name}() expects a boolean")),
     }
@@ -1102,27 +1218,18 @@ fn extract_slot_arg(args: &[ModifierArg]) -> Option<String> {
     None
 }
 
-fn extract_binding_arg(args: &[ModifierArg]) -> Option<String> {
-    for a in args {
-        match a {
-            ModifierArg::Binding(b) => return Some(b.clone()),
-            ModifierArg::Named { value, .. } => {
-                if let ModifierArg::Binding(b) = value.as_ref() {
-                    return Some(b.clone());
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
 /// Parses CSS hex (`#RGB`, `#RRGGBB`, `#RRGGBBAA`), `rgb(...)`, `rgba(...)`, `hsl(...)`,
 /// or common named colors into an [`iced::Color`].
+///
+/// Strictly UTF-8 safe (guards `hex.is_ascii()` before byte slicing so inputs like `#☃`
+/// return `None` cleanly without panicking).
 #[must_use]
 pub fn parse_color(raw: &str) -> Option<Color> {
     let s = raw.trim().trim_start_matches('.');
     if let Some(hex) = s.strip_prefix('#') {
+        if !hex.is_ascii() {
+            return None;
+        }
         return match hex.len() {
             3 => {
                 let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
@@ -1212,7 +1319,7 @@ fn parse_color_fn(name: &str, args: &[ModifierArg]) -> Option<Color> {
 }
 
 // ============================================================================
-// Zero-Dependency Bounded Lexer & Parser (`ModifierParser`)
+// Zero-Dependency Bounded UTF-8-Safe Lexer & Parser (`ModifierParser`)
 // ============================================================================
 
 const DISALLOWED_KEYWORDS: &[&str] =
@@ -1227,7 +1334,8 @@ pub struct ModifierParser<'a> {
 }
 
 impl<'a> ModifierParser<'a> {
-    /// Parses a native Iced modifier chain with strict DoS caps (`SPEC.md` §6.2).
+    /// Parses a native Iced modifier chain with strict DoS caps and full UTF-8 boundary safety
+    /// (`SPEC.md` §6.2).
     #[must_use]
     pub fn parse(src: &'a str) -> ParsedModifierChain {
         if src.len() > MAX_STYLE_BYTES {
@@ -1272,12 +1380,14 @@ impl<'a> ModifierParser<'a> {
                 p.pos += 1;
             }
             let Some(name) = p.read_ident() else {
-                let bad = p.bytes[p.pos] as char;
+                // Always advance by full UTF-8 char length (never landing mid-character!).
+                let Some(ch) = p.next_char() else {
+                    break;
+                };
                 p.push_issue(
                     diag_codes::MOD_LIMIT_EXCEEDED,
-                    format!("Unexpected character '{bad}' at byte {}", p.pos),
+                    format!("Unexpected character '{ch}' at byte {}", p.pos - ch.len_utf8()),
                 );
-                p.pos += 1;
                 continue;
             };
             if DISALLOWED_KEYWORDS.contains(&name.as_str()) {
@@ -1325,6 +1435,16 @@ impl<'a> ModifierParser<'a> {
         self.bytes.get(self.pos).copied()
     }
 
+    /// Reads and consumes the next full UTF-8 scalar value cleanly without risking mid-char slices.
+    fn next_char(&mut self) -> Option<char> {
+        if self.pos >= self.src.len() || !self.src.is_char_boundary(self.pos) {
+            return None;
+        }
+        let ch = self.src[self.pos..].chars().next()?;
+        self.pos += ch.len_utf8();
+        Some(ch)
+    }
+
     fn skip_ws(&mut self) {
         while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
             self.pos += 1;
@@ -1344,6 +1464,9 @@ impl<'a> ModifierParser<'a> {
                     self.pos += 1;
                 }
                 self.pos = (self.pos + 2).min(self.bytes.len());
+                while self.pos < self.src.len() && !self.src.is_char_boundary(self.pos) {
+                    self.pos += 1;
+                }
             } else {
                 break;
             }
@@ -1394,10 +1517,83 @@ impl<'a> ModifierParser<'a> {
                     self.pos += 1;
                     return Ok(args);
                 }
-                Some(b'{') => return Err("Disallowed brace block inside modifier arguments".to_owned()),
+                Some(b'{') => {
+                    return Err("Disallowed brace block inside modifier arguments".to_owned());
+                }
                 _ => return Err(format!("Expected ',' or ')' at byte {}", self.pos)),
             }
         }
+    }
+
+    /// Parses one-way `attr(name [type(<type>)][, fallback])` (`SPEC.md` §7.4).
+    fn parse_attr_lookup(&mut self, depth: usize) -> Result<ModifierArg, String> {
+        if depth > MAX_EXPR_DEPTH {
+            return Err(format!("Expression nesting depth exceeded {MAX_EXPR_DEPTH}"));
+        }
+        self.pos += 1; // '('
+        self.skip_ws();
+        let name = if matches!(self.peek(), Some(b'"' | b'\'')) {
+            self.parse_quoted_string()?
+        } else {
+            self.read_ident()
+                .ok_or_else(|| "attr() requires an attribute name".to_owned())?
+        };
+        self.skip_ws();
+
+        // Optional `type(<type>)` syntax (CSS Values 5 / SPEC.md §7.4).
+        let mut value_type: Option<String> = None;
+        if self.src[self.pos..].starts_with("type(") {
+            self.pos += "type(".len();
+            self.skip_ws();
+            let type_start = self.pos;
+            while let Some(b) = self.peek() {
+                if b == b')' {
+                    break;
+                }
+                if b == b'{' || b == b'}' {
+                    return Err("Disallowed brace token inside attr() type(...)".to_owned());
+                }
+                self.next_char();
+            }
+            if self.peek() != Some(b')') {
+                return Err("Unterminated type(...) inside attr()".to_owned());
+            }
+            let raw_ty = self.src[type_start..self.pos].trim().to_owned();
+            self.pos += 1; // ')'
+            if !raw_ty.is_empty() {
+                value_type = Some(raw_ty);
+            }
+            self.skip_ws();
+        }
+
+        let mut fallback: Option<String> = None;
+        if self.peek() == Some(b',') {
+            self.pos += 1;
+            self.skip_ws();
+            if self.peek() != Some(b')') {
+                let fb_arg = self.parse_single_arg(depth + 1)?;
+                fallback = Some(match fb_arg {
+                    ModifierArg::String(s) | ModifierArg::Ident(s) | ModifierArg::DotMember(s) => s,
+                    ModifierArg::Number(n) => format!("{n}"),
+                    ModifierArg::Bool(b) => b.to_string(),
+                    ModifierArg::Color(c) => format!(
+                        "#{:02x}{:02x}{:02x}{:02x}",
+                        (c.r.clamp(0.0, 1.0) * 255.0).round() as u8,
+                        (c.g.clamp(0.0, 1.0) * 255.0).round() as u8,
+                        (c.b.clamp(0.0, 1.0) * 255.0).round() as u8,
+                        (c.a.clamp(0.0, 1.0) * 255.0).round() as u8,
+                    ),
+                    _ => String::new(),
+                });
+            }
+            self.skip_ws();
+        }
+
+        if self.peek() != Some(b')') {
+            return Err(format!("Expected ')' closing attr() at byte {}", self.pos));
+        }
+        self.pos += 1; // ')'
+        Ok(ModifierArg::AttrLookup { name, value_type, fallback })
     }
 
     fn parse_single_arg(&mut self, depth: usize) -> Result<ModifierArg, String> {
@@ -1423,13 +1619,10 @@ impl<'a> ModifierParser<'a> {
                     .map(ModifierArg::Color)
                     .ok_or_else(|| format!("Invalid hex color '{raw}'"))
             }
-            b'$' => {
-                self.pos += 1;
-                let ident = self
-                    .read_ident()
-                    .ok_or_else(|| "Expected attribute name after '$'".to_owned())?;
-                Ok(ModifierArg::Binding(ident))
-            }
+            b'$' => Err(
+                "Two-way '$' syntax is prohibited under Fyre strict unidirectional data flow; use one-way attr(name, fallback) + upward events"
+                    .to_owned(),
+            ),
             b':' => {
                 self.pos += 1;
                 let ident = self
@@ -1468,19 +1661,10 @@ impl<'a> ModifierParser<'a> {
                     return Ok(ModifierArg::Named { key: ident, value: Box::new(val) });
                 }
                 if self.peek() == Some(b'(') {
-                    let call_args = self.parse_arg_list(depth + 1)?;
                     if ident == "attr" {
-                        let name = match call_args.first() {
-                            Some(ModifierArg::Ident(s) | ModifierArg::String(s)) => s.clone(),
-                            _ => return Err("attr() requires an attribute name".to_owned()),
-                        };
-                        let fallback = call_args.get(1).map(|a| match a {
-                            ModifierArg::String(s) | ModifierArg::Ident(s) => s.clone(),
-                            ModifierArg::Number(n) => format!("{n}"),
-                            _ => String::new(),
-                        });
-                        return Ok(ModifierArg::AttrLookup { name, fallback });
+                        return self.parse_attr_lookup(depth + 1);
                     }
+                    let call_args = self.parse_arg_list(depth + 1)?;
                     if let Some(c) = parse_color_fn(&ident, &call_args) {
                         return Ok(ModifierArg::Color(c));
                     }
@@ -1509,21 +1693,25 @@ impl<'a> ModifierParser<'a> {
             }
             if b == b'\\' {
                 self.pos += 1;
-                let esc = self.peek().ok_or_else(|| "Unterminated escape in string".to_owned())?;
-                self.pos += 1;
+                // Strictly decode a full UTF-8 scalar value after `\` so multi-byte escapes
+                // such as `"\é"` or `"\🦀"` never split a UTF-8 codepoint and panic!
+                let esc = self
+                    .next_char()
+                    .ok_or_else(|| "Unterminated escape in string".to_owned())?;
                 match esc {
-                    b'n' => out.push('\n'),
-                    b't' => out.push('\t'),
-                    b'r' => out.push('\r'),
-                    b'\\' => out.push('\\'),
-                    b'"' => out.push('"'),
-                    b'\'' => out.push('\''),
-                    other => out.push(other as char),
+                    'n' => out.push('\n'),
+                    't' => out.push('\t'),
+                    'r' => out.push('\r'),
+                    '\\' => out.push('\\'),
+                    '"' => out.push('"'),
+                    '\'' => out.push('\''),
+                    other => out.push(other),
                 }
             } else {
-                let ch = self.src[self.pos..].chars().next().ok_or("Invalid UTF-8")?;
+                let ch = self
+                    .next_char()
+                    .ok_or_else(|| "Invalid UTF-8 boundary in quoted string".to_owned())?;
                 out.push(ch);
-                self.pos += ch.len_utf8();
             }
         }
         Err("Unterminated quoted string in modifier".to_owned())

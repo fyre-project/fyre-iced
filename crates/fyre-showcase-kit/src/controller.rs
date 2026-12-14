@@ -8,11 +8,11 @@ use fyre_bridge::{
     FyreClientProfile, FyreColorScheme, FyreDialogKind, FyreDialogResponse, FyreHost,
     FyreInputEvent, FyreLifecyclePresentation, FyreLifecycleTemplateKind, FyreNodeId,
     FyrePresentationHint, FyreRouteResponse, FyreSubtreeNode, FyreTabId, LocalVmlMockHost,
-    RenderOp, VSS_GENERIC_MEDIA_TYPE, VSS_MEDIA_TYPE, crane_mock_version,
+    RenderOp, VSS_GENERIC_MEDIA_TYPE, crane_mock_version,
 };
 use fyre_iced::{
     AsyncImagePhase, FetchedResource, FyreEngine, FyreFontResourceFetcher, FyreLifecycleContext,
-    FyreMessage,
+    FyreMessage, FyreNodeExt, IcedProfilePresets, VSS_MEDIA_TYPE,
 };
 use iced::Task;
 
@@ -108,7 +108,7 @@ impl ShowcaseController {
             for path in ["/desktop-native", "/device-native"] {
                 let ver = crane_ver.clone();
                 let cnt = Arc::clone(&counter);
-                host.register_route(path, move |prof| {
+                host.register_route(path, move |prof, _accept| {
                     FyreRouteResponse::vml(route_vml(
                         "/desktop-native",
                         prof,
@@ -127,7 +127,7 @@ impl ShowcaseController {
                 let p = r.path;
                 let ver = crane_ver.clone();
                 let cnt = Arc::clone(&counter);
-                host.register_route(p, move |prof| {
+                host.register_route(p, move |prof, _accept| {
                     FyreRouteResponse::vml(route_vml(p, prof, cnt.load(Ordering::Relaxed), &ver))
                 });
             }
@@ -142,7 +142,7 @@ impl ShowcaseController {
                 let s = sub.to_owned();
                 let ver = crane_ver.clone();
                 let cnt = Arc::clone(&counter);
-                host.register_route(s.clone(), move |prof| {
+                host.register_route(s.clone(), move |prof, _accept| {
                     FyreRouteResponse::vml(route_vml(&s, prof, cnt.load(Ordering::Relaxed), &ver))
                 });
             }
@@ -298,7 +298,7 @@ impl ShowcaseController {
                     .engine
                     .tab(self.tab_id)
                     .and_then(|s| s.store.node(*nid))
-                    .is_some_and(fyre_iced::FyreNode::is_disabled)
+                    .is_some_and(FyreNodeExt::is_disabled)
                 {
                     return None;
                 }
@@ -421,7 +421,7 @@ impl ShowcaseController {
             }
             "preset-toggle-tiling" => {
                 let mut prof = self.engine.host().client_profile().clone();
-                prof.tiling = !prof.tiling;
+                prof.tiling = Some(!prof.tiling.unwrap_or(false));
                 self.engine.set_client_profile(prof);
                 self.navigate("/desktop-native");
                 true
@@ -626,7 +626,7 @@ impl ShowcaseController {
             }
             "resiliency-toggle-diag" => {
                 let _ = self.engine.audit_tab_render_diagnostics(self.tab_id);
-                #[cfg(debug_assertions)]
+                #[cfg(all(debug_assertions, not(doctest)))]
                 {
                     let _ = self
                         .engine

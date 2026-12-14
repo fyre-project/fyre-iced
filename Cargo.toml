@@ -1,7 +1,6 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/fyre-bridge",
     "crates/fyre-iced",
     "crates/fyre-location",
     "crates/fyre-motion",
@@ -14,12 +13,12 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-authors = ["Fyre Contributors"]
+authors = ["Brian Cardarella"]
 rust-version = "1.88"
 
 [workspace.dependencies]
 iced = { version = "0.14.0", features = ["canvas", "image", "svg", "tokio", "advanced", "markdown"] }
-fyre-bridge = { path = "crates/fyre-bridge" }
+fyre-bridge = { version = "0.3.0", git = "https://github.com/fyre-project/fyre-bridge-rs.git", tag = "v0.3.0" }
 fyre-iced = { path = "crates/fyre-iced" }
 fyre-location = { path = "crates/fyre-location" }
 fyre-motion = { path = "crates/fyre-motion" }
