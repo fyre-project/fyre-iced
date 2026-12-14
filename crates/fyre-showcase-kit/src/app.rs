@@ -1,7 +1,7 @@
 //! Full Iced GUI shell (`ShowcaseApp`), headless 16-route verification (`run_headless_check`),
 //! and reproducible Release performance benchmark (`run_release_benchmark`).
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use fyre_bridge::{
     FyreColorScheme, FyreDiagnosticSeverity, FyreHost, FyreNodeId, FyreSubtreeNode, FyreTabId,
@@ -9,7 +9,7 @@ use fyre_bridge::{
 };
 use fyre_iced::{FyreMessage, FyreNodeStore, IcedStyleRegistry};
 use iced::widget::{button, column, container, row, rule, scrollable, space, svg, text};
-use iced::{Alignment, Background, Border, Color, Element, Length, Padding, Task, Theme};
+use iced::{Alignment, Background, Border, Color, Element, Length, Padding, Size, Subscription, Task, Theme};
 
 use crate::controller::ShowcaseController;
 use crate::fixtures::{FYRE_MARK_SVG, ICED_VSS, TOKENS_VSS};
@@ -37,6 +37,11 @@ pub enum ShowcaseMessage {
     SelectInspectorTab(InspectorTab),
     CopyInspectorSource,
     ToggleTheme,
+    WindowResized(Size),
+    AnimationTick,
+    GoBack,
+    GoForward,
+    Quit,
     Fyre(FyreMessage),
 }
 
@@ -46,6 +51,8 @@ pub struct ShowcaseApp {
     pub show_inspector: bool,
     pub inspector_tab: InspectorTab,
     pub copied_feedback: bool,
+    pub window_width: f32,
+    brand_svg_handle: svg::Handle,
 }
 
 impl ShowcaseApp {
@@ -53,15 +60,18 @@ impl ShowcaseApp {
         let route = find_route(&options.initial_route)
             .map(|r| r.path)
             .unwrap_or("/counter");
-        let controller = ShowcaseController::boot(route);
+        let mut controller = ShowcaseController::boot(route);
+        let init_task = controller.engine.drain_iced_tasks().map(ShowcaseMessage::Fyre);
         (
             Self {
                 controller,
                 show_inspector: options.show_inspector,
                 inspector_tab: InspectorTab::Vml,
                 copied_feedback: false,
+                window_width: 1280.0,
+                brand_svg_handle: svg::Handle::from_memory(FYRE_MARK_SVG),
             },
-            Task::none(),
+            init_task,
         )
     }
 
@@ -80,12 +90,43 @@ impl ShowcaseApp {
         }
     }
 
+    /// Subscribes to live window resize events (`@media` & viewport sync), conditional 30 FPS
+    /// animation ticks (gated on `!reduced_motion` and mounted animated widgets), and desktop
+    /// keyboard shortcuts (`⌘Q`/`Ctrl+Q`, `⌘I`/`Ctrl+I`, `⌘[`/`⌘]`).
+    pub fn subscription(&self) -> Subscription<ShowcaseMessage> {
+        let mut subs = Vec::with_capacity(3);
+        subs.push(
+            iced::window::resize_events().map(|(_id, size)| ShowcaseMessage::WindowResized(size)),
+        );
+        let reduced_motion = self.controller.engine.host().client_profile().reduced_motion;
+        if !reduced_motion && self.controller.engine.has_active_animations() {
+            subs.push(
+                iced::time::every(Duration::from_millis(33)).map(|_| ShowcaseMessage::AnimationTick),
+            );
+        }
+        subs.push(iced::keyboard::listen().filter_map(|event| match event {
+            iced::keyboard::Event::KeyPressed { key, modifiers, .. } if modifiers.command() => {
+                match key.as_ref() {
+                    iced::keyboard::Key::Character("q" | "Q") => Some(ShowcaseMessage::Quit),
+                    iced::keyboard::Key::Character("i" | "I") => {
+                        Some(ShowcaseMessage::ToggleInspector)
+                    }
+                    iced::keyboard::Key::Character("[") => Some(ShowcaseMessage::GoBack),
+                    iced::keyboard::Key::Character("]") => Some(ShowcaseMessage::GoForward),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }));
+        Subscription::batch(subs)
+    }
+
     pub fn update(&mut self, message: ShowcaseMessage) -> Task<ShowcaseMessage> {
         match message {
             ShowcaseMessage::SelectRoute(path) => {
                 self.copied_feedback = false;
                 self.controller.navigate(&path);
-                Task::none()
+                self.controller.engine.drain_iced_tasks().map(ShowcaseMessage::Fyre)
             }
             ShowcaseMessage::ToggleInspector => {
                 self.show_inspector = !self.show_inspector;
@@ -108,8 +149,37 @@ impl ShowcaseApp {
             }
             ShowcaseMessage::ToggleTheme => {
                 self.controller.toggle_color_scheme();
-                Task::none()
+                self.controller.engine.drain_iced_tasks().map(ShowcaseMessage::Fyre)
             }
+            ShowcaseMessage::WindowResized(size) => {
+                self.window_width = size.width.max(320.0);
+                let task = self
+                    .controller
+                    .engine
+                    .handle_message(FyreMessage::WindowResized {
+                        width: size.width,
+                        height: size.height,
+                    })
+                    .map(ShowcaseMessage::Fyre);
+                if self.controller.active_route == "/desktop-native" {
+                    self.controller.navigate("/desktop-native");
+                }
+                task
+            }
+            ShowcaseMessage::AnimationTick => self
+                .controller
+                .engine
+                .handle_message(FyreMessage::AnimationTick)
+                .map(ShowcaseMessage::Fyre),
+            ShowcaseMessage::GoBack => self
+                .controller
+                .handle_fyre_message(FyreMessage::GoBack)
+                .map(ShowcaseMessage::Fyre),
+            ShowcaseMessage::GoForward => self
+                .controller
+                .handle_fyre_message(FyreMessage::GoForward)
+                .map(ShowcaseMessage::Fyre),
+            ShowcaseMessage::Quit => iced::exit(),
             ShowcaseMessage::Fyre(msg) => {
                 self.controller.handle_fyre_message(msg).map(ShowcaseMessage::Fyre)
             }
@@ -121,16 +191,18 @@ impl ShowcaseApp {
             == FyreColorScheme::Dark;
         let sidebar_bg = if dark { Color::from_rgb8(11, 17, 30) } else { Color::from_rgb8(241, 245, 249) };
         let border_col = if dark { Color::from_rgb8(51, 65, 85) } else { Color::from_rgb8(203, 213, 225) };
+        let title_col = if dark { Color::from_rgb8(248, 250, 252) } else { Color::from_rgb8(15, 23, 42) };
+        let subtitle_col = if dark { Color::from_rgb8(148, 163, 184) } else { Color::from_rgb8(71, 85, 105) };
 
         let brand_header = row![
-            svg(svg::Handle::from_memory(FYRE_MARK_SVG))
+            svg(self.brand_svg_handle.clone())
                 .width(Length::Fixed(28.0))
                 .height(Length::Fixed(28.0)),
             column![
-                text("Fyre Iced").size(15),
+                text("Fyre Iced").size(15).color(title_col),
                 text(format!("crane-mock v{}", crane_mock_version()))
                     .size(11)
-                    .color(Color::from_rgb8(148, 163, 184)),
+                    .color(subtitle_col),
             ]
             .spacing(1),
         ]
@@ -183,26 +255,25 @@ impl ShowcaseApp {
             ..Default::default()
         });
 
-        let center_viewport = container(
-            scrollable(self.controller.engine.view().map(ShowcaseMessage::Fyre))
-                .width(Length::Fill)
-                .height(Length::Fill),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .padding(16);
+        // Base document scrolling lives strictly INSIDE `engine.view()` underneath all modals,
+        // dialogs, lifecycle overlays, and debug diagnostics so overlays fill the full viewport!
+        let center_viewport = container(self.controller.engine.view().map(ShowcaseMessage::Fyre))
+            .width(Length::Fill)
+            .height(Length::Fill);
 
         let mut shell = row![sidebar, center_viewport]
             .width(Length::Fill)
             .height(Length::Fill);
 
         if self.show_inspector {
+            let inspector_w = (self.window_width * 0.34).clamp(300.0, 420.0);
             let inspector_pane = view_source_inspector(
                 self.inspector_tab,
                 &self.controller.active_vml,
                 ICED_VSS,
                 TOKENS_VSS,
                 self.copied_feedback,
+                inspector_w,
                 ShowcaseMessage::SelectInspectorTab,
                 ShowcaseMessage::CopyInspectorSource,
             );

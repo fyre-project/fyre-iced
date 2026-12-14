@@ -2,21 +2,23 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
 use fyre_bridge::{
-    FyreClientProfile, FyreColorScheme, FyreConnectionState, FyreDialogKind,
+    FyreClientProfile, FyreColorScheme, FyreConnectionState, FyreControlState, FyreDialogKind,
     FyreDialogResponse, FyreFontDisplay, FyreFontFacePayload, FyreFontStyle, FyreHost,
-    FyreInputEvent, FyreNodeId, FyrePresentationHint, FyreReachabilityState, FyreSubtreeNode,
-    FyreTabId, RenderCommit, RenderOp, VSS_GENERIC_MEDIA_TYPE, VSS_MEDIA_TYPE, diag_codes,
+    FyreInputEvent, FyreLifecyclePresentation, FyreLifecycleTemplateKind, FyreNodeId,
+    FyrePresentationHint, FyreReachabilityState, FyreSubtreeNode, FyreTabId, RenderCommit,
+    RenderOp, VSS_GENERIC_MEDIA_TYPE, VSS_MEDIA_TYPE, diag_codes,
 };
 use fyre_iced::{
-    AsyncImagePhase, FyreAriaMetadata, FyreEngine, FyreFontRegistry, FyreImageLoader, FyreMessage,
-    FyreNodeStore, IcedStyleRegistry, MAX_FROZEN_SNAPSHOTS, NavigationCoordinator,
-    SafeAttributes,
+    AsyncImagePhase, FyreAriaMetadata, FyreEngine, FyreFontRegistry, FyreImageLoader,
+    FyreLifecycleContext, FyreMessage, FyreNodeStore, IcedStyleRegistry, MAX_FROZEN_SNAPSHOTS,
+    NavigationCoordinator, SafeAttributes, is_radio_selected,
 };
 use iced::Color;
-use iced::widget::text;
+use iced::widget::{text, text_editor};
 
 #[test]
 fn cat2_boot_immutable_manifest_custom_views_modifiers_and_case_lookup() {
@@ -555,4 +557,418 @@ fn media_fonts_aria_and_concurrent_style_registry() {
     for th in threads {
         th.join().expect("style thread ok");
     }
+}
+
+#[test]
+fn interactive_text_editor_multi_keystroke_preserves_cursor_and_skips_non_edits() {
+    let mut engine = FyreEngine::with_local_mock(FyreClientProfile::cosmic_wayland());
+    engine.host_mut().register_static_route(
+        "/editor",
+        r#"<!doctype iced+vml><vml><body><Column>
+            <TextEditor id="ed" value="" placeholder="Type here" />
+            <TextEditor id="ed-disabled" value="locked" disabled="true" />
+        </Column></body></vml>"#,
+    );
+    let edit_event_count = Arc::new(AtomicUsize::new(0));
+    let count_clone = Arc::clone(&edit_event_count);
+    engine.host_mut().on_input(move |_host, _tab, ev| {
+        if matches!(ev, FyreInputEvent::EditControl { .. }) {
+            count_clone.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    engine.start().unwrap();
+    let tab = engine.open_tab(Some("/editor"));
+
+    let ed_id = engine.tab(tab).unwrap().store.find_by_attr_id("ed").unwrap();
+    let disabled_id = engine.tab(tab).unwrap().store.find_by_attr_id("ed-disabled").unwrap();
+
+    // Type "hello" character by character through full crane-mock echo round-trips.
+    let expected_prefixes = ["h", "he", "hel", "hell", "hello"];
+    for (idx, ch) in ['h', 'e', 'l', 'l', 'o'].into_iter().enumerate() {
+        let _ = engine.handle_message(FyreMessage::TextEditorAction(
+            ed_id,
+            text_editor::Action::Edit(text_editor::Edit::Insert(ch)),
+        ));
+        let session = engine.tab(tab).unwrap();
+        let (_, content) = session.render_state.text_editors.get(&ed_id).unwrap();
+        assert_eq!(content.text(), expected_prefixes[idx], "keystroke #{idx} reversed or corrupted text");
+        assert_eq!(
+            content.cursor().position.column,
+            idx + 1,
+            "cursor snapped back instead of staying at column {}",
+            idx + 1
+        );
+        assert_eq!(
+            session.store.node(ed_id).unwrap().control_state.as_ref().and_then(FyreControlState::as_text),
+            Some(expected_prefixes[idx])
+        );
+    }
+    assert_eq!(edit_event_count.load(Ordering::Relaxed), 5);
+
+    // Cursor moves and selections MUST NOT emit EditControl or bump node revision!
+    let rev_before_moves = engine.tab(tab).unwrap().store.node(ed_id).unwrap().revision;
+    let _ = engine.handle_message(FyreMessage::TextEditorAction(
+        ed_id,
+        text_editor::Action::Move(text_editor::Motion::Left),
+    ));
+    let _ = engine.handle_message(FyreMessage::TextEditorAction(
+        ed_id,
+        text_editor::Action::Select(text_editor::Motion::Left),
+    ));
+    let _ = engine.handle_message(FyreMessage::TextEditorAction(
+        ed_id,
+        text_editor::Action::Move(text_editor::Motion::Right),
+    ));
+    assert_eq!(
+        edit_event_count.load(Ordering::Relaxed),
+        5,
+        "cursor moves/selections must not emit EditControl"
+    );
+    assert_eq!(
+        engine.tab(tab).unwrap().store.node(ed_id).unwrap().revision,
+        rev_before_moves
+    );
+
+    // Move to end, then left once (column 4, before 'o'), and insert '!' -> "hell!o".
+    let _ = engine.handle_message(FyreMessage::TextEditorAction(
+        ed_id,
+        text_editor::Action::Move(text_editor::Motion::End),
+    ));
+    let _ = engine.handle_message(FyreMessage::TextEditorAction(
+        ed_id,
+        text_editor::Action::Move(text_editor::Motion::Left),
+    ));
+    let _ = engine.handle_message(FyreMessage::TextEditorAction(
+        ed_id,
+        text_editor::Action::Edit(text_editor::Edit::Insert('!')),
+    ));
+    {
+        let (_, content) = engine.tab(tab).unwrap().render_state.text_editors.get(&ed_id).unwrap();
+        assert_eq!(content.text(), "hell!o");
+        assert_eq!(content.cursor().position.column, 5);
+    }
+
+    // Disabled TextEditor suppresses edit actions.
+    let _ = engine.handle_message(FyreMessage::TextEditorAction(
+        disabled_id,
+        text_editor::Action::Edit(text_editor::Edit::Insert('X')),
+    ));
+    {
+        let (_, content) =
+            engine.tab(tab).unwrap().render_state.text_editors.get(&disabled_id).unwrap();
+        assert_eq!(content.text(), "locked");
+    }
+
+    // Genuine external server SetControlState update with different text syncs into Content.
+    let _ = engine.host_mut().emit_ops(
+        tab,
+        vec![RenderOp::SetControlState {
+            node_id: ed_id,
+            state: FyreControlState::text("server-reset"),
+        }],
+    );
+    engine.poll_host_events();
+    let (_, content) = engine.tab(tab).unwrap().render_state.text_editors.get(&ed_id).unwrap();
+    assert_eq!(content.text(), "server-reset");
+}
+
+#[test]
+fn interactive_radio_initial_selection_mutual_exclusion_and_disabled() {
+    let mut engine = FyreEngine::with_local_mock(FyreClientProfile::cosmic_wayland());
+    engine.host_mut().register_static_route(
+        "/radios",
+        r#"<!doctype iced+vml><vml><body><Column>
+            <Row>
+                <Radio id="r-wgpu" group="renderer" label="wgpu" value="wgpu" selected="wgpu" />
+                <Radio id="r-skia" group="renderer" label="skia" value="skia" selected="wgpu" />
+                <Radio id="r-gl" group="renderer" label="gl" value="gl" disabled="true" />
+            </Row>
+            <Row>
+                <Radio id="t-dark" group="theme" label="Dark" value="dark" checked="true" />
+                <Radio id="t-light" group="theme" label="Light" value="light" checked="false" />
+            </Row>
+        </Column></body></vml>"#,
+    );
+    engine.start().unwrap();
+    let tab = engine.open_tab(Some("/radios"));
+
+    let store = &engine.tab(tab).unwrap().store;
+    let r_wgpu = store.find_by_attr_id("r-wgpu").unwrap();
+    let r_skia = store.find_by_attr_id("r-skia").unwrap();
+    let r_gl = store.find_by_attr_id("r-gl").unwrap();
+    let t_dark = store.find_by_attr_id("t-dark").unwrap();
+    let t_light = store.find_by_attr_id("t-light").unwrap();
+
+    // Initial boot: at most ONE selected per group (never both selected from value fallback!).
+    assert!(is_radio_selected(store.node(r_wgpu).unwrap()));
+    assert!(!is_radio_selected(store.node(r_skia).unwrap()));
+    assert!(!is_radio_selected(store.node(r_gl).unwrap()));
+    assert!(is_radio_selected(store.node(t_dark).unwrap()));
+    assert!(!is_radio_selected(store.node(t_light).unwrap()));
+
+    // Selecting r-skia deselects r-wgpu in group "renderer" without disturbing group "theme".
+    let _ = engine.handle_message(FyreMessage::RadioSelected(r_skia, "skia".to_owned()));
+    let store = &engine.tab(tab).unwrap().store;
+    assert!(!is_radio_selected(store.node(r_wgpu).unwrap()));
+    assert!(is_radio_selected(store.node(r_skia).unwrap()));
+    assert!(!is_radio_selected(store.node(r_gl).unwrap()));
+    assert!(is_radio_selected(store.node(t_dark).unwrap()));
+    assert!(!is_radio_selected(store.node(t_light).unwrap()));
+
+    // Disabled radio ignores selection attempts.
+    let _ = engine.handle_message(FyreMessage::RadioSelected(r_gl, "gl".to_owned()));
+    let store = &engine.tab(tab).unwrap().store;
+    assert!(is_radio_selected(store.node(r_skia).unwrap()));
+    assert!(!is_radio_selected(store.node(r_gl).unwrap()));
+    assert!(engine.diagnostics().entries().iter().any(|d| d.code == diag_codes::EVT_SUPPRESSED));
+}
+
+#[test]
+fn interactive_combobox_slider_tabview_disclosure_and_all_wired_modifiers() {
+    let mut engine = FyreEngine::with_local_mock(FyreClientProfile::cosmic_wayland());
+    engine.host_mut().register_static_route(
+        "/controls",
+        r#"<!doctype iced+vml><vml><body><Column style=".min_width(240).min_height(120).searchable($query)" query="init">
+            <Text style=".font_weight(semibold).underline().strikethrough().opacity(0.75)">Styled Copy</Text>
+            <ComboBox id="cb" options="Alpha,Beta,Gamma" selection="Alpha" />
+            <Slider id="sl" value="25" in="0...100" step="5" />
+            <DisclosureGroup id="dg" label="More" isExpanded="false"><Text>Hidden</Text></DisclosureGroup>
+            <TabView id="tv" selection="first">
+                <Tab value="first" label="First"><Text>Tab 1</Text></Tab>
+                <Tab value="second" label="Second"><Text>Tab 2</Text></Tab>
+            </TabView>
+            <Image src="https://fyre.dev/demo.rgba" style=".content_fit(cover).resizable(true)" />
+            <Container style=".sheet($showSheet, :sheetContent).full_screen_cover($showCover, :coverContent)" showSheet="true" showCover="false">
+                <Text>Base</Text>
+                <Text template="sheetContent">Sheet Slot</Text>
+                <Text template="coverContent">Cover Slot</Text>
+            </Container>
+        </Column></body></vml>"#,
+    );
+    engine.images().insert_rgba("https://fyre.dev/demo.rgba", 8, 8, vec![255; 256]);
+    engine.start().unwrap();
+    let tab = engine.open_tab(Some("/controls"));
+
+    // Verify every previously dead modifier is honestly supported in @supports probe.
+    let sreg = engine.registry().style_registry();
+    for probe in [
+        "min_width(120)",
+        "min_height(48)",
+        "underline()",
+        "strikethrough()",
+        "content_fit(cover)",
+        "resizable(true)",
+        "sheet($open, :body)",
+        "full_screen_cover($open, :cover)",
+        "searchable($query)",
+        "font_weight(semibold)",
+        "font_weight(300)",
+        "opacity(0.6)",
+    ] {
+        assert!(sreg.supports_probe(probe), "expected supports_probe('{probe}') == true");
+    }
+    assert!(!sreg.supports_probe("font_weight(ultra_fake_9999)"));
+    assert!(!sreg.supports_probe("content_fit(bogus_mode)"));
+
+    let cb_id = engine.tab(tab).unwrap().store.find_by_attr_id("cb").unwrap();
+    let sl_id = engine.tab(tab).unwrap().store.find_by_attr_id("sl").unwrap();
+    let dg_id = engine.tab(tab).unwrap().store.find_by_attr_id("dg").unwrap();
+    let tv_id = engine.tab(tab).unwrap().store.find_by_attr_id("tv").unwrap();
+
+    // ComboBox selection updates cleanly without invalidating options list.
+    let _ = engine.handle_message(FyreMessage::SelectionChanged(cb_id, "Gamma".to_owned()));
+    assert_eq!(
+        engine.tab(tab).unwrap().store.node(cb_id).unwrap().control_state.as_ref().and_then(FyreControlState::as_selection),
+        Some("Gamma")
+    );
+    assert_eq!(
+        engine.tab(tab).unwrap().render_state.combo_boxes.get(&cb_id).unwrap().0,
+        vec!["Alpha", "Beta", "Gamma"]
+    );
+
+    // Slider numeric update.
+    let _ = engine.handle_message(FyreMessage::NumericChanged(sl_id, 80.0));
+    assert_eq!(
+        engine.tab(tab).unwrap().store.node(sl_id).unwrap().control_state.as_ref().and_then(FyreControlState::as_number),
+        Some(80.0)
+    );
+
+    // DisclosureGroup toggle.
+    let _ = engine.handle_message(FyreMessage::ToggleChanged(dg_id, true));
+    assert_eq!(
+        engine.tab(tab).unwrap().store.node(dg_id).unwrap().control_state.as_ref().and_then(FyreControlState::as_bool),
+        Some(true)
+    );
+
+    // TabView switch.
+    let _ = engine.handle_message(FyreMessage::SelectionChanged(tv_id, "second".to_owned()));
+    assert_eq!(
+        engine.tab(tab).unwrap().store.node(tv_id).unwrap().control_state.as_ref().and_then(FyreControlState::as_selection),
+        Some("second")
+    );
+
+    // Full view build must emit ZERO unexpected warnings/errors.
+    {
+        let _ = engine.view();
+    }
+    assert!(
+        engine.live_diagnostics().is_empty(),
+        "unexpected diagnostics: {:?}",
+        engine.live_diagnostics()
+    );
+}
+
+#[test]
+fn real_head_vml_lifecycle_template_rendering_and_live_render_diagnostics() {
+    let mut engine = FyreEngine::with_local_mock(FyreClientProfile::cosmic_wayland());
+    engine.host_mut().register_static_route(
+        "/lc",
+        r#"<!doctype iced+vml><vml>
+            <head>
+                <Column template="error" presentation="replace" style=".padding(20)">
+                    <Heading level="2">Custom Tier-1 Error Screen</Heading>
+                    <Text context="errorMessage">Default error</Text>
+                    <Text context="statusCode">500</Text>
+                    <Button action="back">Return</Button>
+                </Column>
+            </head>
+            <body><Column><Text>Healthy Body</Text></Column></body>
+        </vml>"#,
+    );
+    engine.host_mut().register_static_route(
+        "/faulty",
+        r#"<!doctype iced+vml><vml><body><Column>
+            <UnknownFutureTag><Text>Child</Text></UnknownFutureTag>
+            <column><Text>Typo</Text></column>
+            <Text style=".fakeModifier()">Bad mod</Text>
+        </Column></body></vml>"#,
+    );
+    engine.start().unwrap();
+    let tab = engine.open_tab(Some("/lc"));
+
+    // Trigger Tier-1 <head> lifecycle template and verify real parsed VML tree is cached & rendered.
+    engine.trigger_lifecycle_preview(
+        tab,
+        FyreLifecycleTemplateKind::Error,
+        Some(FyreLifecyclePresentation::Replace),
+        FyreLifecycleContext {
+            error_message: Some("Database timeout".to_owned()),
+            status_code: Some(504),
+            failed_url: Some("/lc".to_owned()),
+        },
+    );
+    {
+        let session = engine.tab(tab).unwrap();
+        let tpl_store = session
+            .lifecycle_store
+            .as_ref()
+            .expect("lifecycle_store must cache parsed <head> VML template");
+        let root_id = tpl_store.root_id().expect("template root");
+        let tpl_text = tpl_store.text_content(root_id);
+        assert!(
+            tpl_text.contains("Custom Tier-1 Error Screen"),
+            "expected real <head> template content, got '{tpl_text}'"
+        );
+        let _el = engine.view();
+        assert!(
+            session.last_render_diagnostics().is_empty(),
+            "clean <head> lifecycle template produced unexpected diagnostics: {:?}",
+            session.last_render_diagnostics()
+        );
+    }
+
+    // Declarative `action="back"` clears active lifecycle template and restores body.
+    let _ = engine.handle_message(FyreMessage::LifecycleAction("back".to_owned()));
+    assert!(engine.tab(tab).unwrap().lifecycle_store.is_none());
+
+    // Calling `engine.view()` directly MUST capture live render diagnostics (never discard them!).
+    engine.navigate(tab, "/faulty");
+    {
+        let _el = engine.view();
+    }
+    let live = engine.live_diagnostics();
+    assert!(live.iter().any(|d| d.code == diag_codes::TAG_UNKNOWN), "missing FYRE-TAG-001 in {live:?}");
+    assert!(live.iter().any(|d| d.code == diag_codes::TAG_CASING), "missing FYRE-TAG-002 in {live:?}");
+    assert!(live.iter().any(|d| d.code == diag_codes::MOD_UNKNOWN), "missing FYRE-MOD-001 in {live:?}");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn devtools_mcp_returns_real_tree_geometry_diagnostics_and_reads_large_bodies() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    use fyre_bridge::{FyreDevToolsOptions, FyreRect};
+
+    let mut engine = FyreEngine::with_local_mock(FyreClientProfile::cosmic_wayland());
+    engine
+        .register_function("echo.len", Arc::new(|_, _, arg| Ok(format!("{{\"len\":{}}}", arg.len()))))
+        .unwrap();
+    engine.host_mut().register_static_route(
+        "/inspect",
+        r#"<!doctype iced+vml><vml><body><Column id="root-col"><Heading id="hdr">Live Tree</Heading></Column></body></vml>"#,
+    );
+    engine.start().unwrap();
+    let tab = engine.open_tab(Some("/inspect"));
+    let hdr_id = engine.tab(tab).unwrap().store.find_by_attr_id("hdr").unwrap();
+    engine.tab(tab).unwrap().geometry.update_node(
+        hdr_id,
+        FyreRect::new(24.0, 40.0, 220.0, 32.0),
+        true,
+        2,
+        None,
+        Some("Live Tree"),
+    );
+    engine.diagnostics_mut().record(fyre_bridge::FyreDiagnostic::warning(
+        diag_codes::MOD_UNKNOWN,
+        "Sample diagnostic for MCP test",
+    ));
+
+    let _info = engine
+        .start_devtools(&FyreDevToolsOptions {
+            enabled: true,
+            enable_mcp: true,
+            host: "127.0.0.1".to_owned(),
+            mcp_port: 0,
+            ..Default::default()
+        })
+        .expect("start devtools");
+    let port = engine.devtools_mcp_port().expect("ephemeral MCP port bound");
+
+    let send_rpc = |body: &str| -> String {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect MCP");
+        let req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream.write_all(req.as_bytes()).expect("write MCP request");
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).expect("read MCP response");
+        resp.split_once("\r\n\r\n").map_or(resp.clone(), |(_, b)| b.to_owned())
+    };
+
+    let tree_resp = send_rpc(r#"{"jsonrpc":"2.0","method":"fyre.getTree","params":{}}"#);
+    assert!(tree_resp.contains("\"rootId\""), "expected real tree JSON, got: {tree_resp}");
+    assert!(tree_resp.contains("Live Tree"), "expected tree text content, got: {tree_resp}");
+
+    let geom_resp = send_rpc(r#"{"jsonrpc":"2.0","method":"fyre.getGeometry","params":{}}"#);
+    assert!(geom_resp.contains("\"trackedCount\":1"), "expected real geometry JSON, got: {geom_resp}");
+    assert!(geom_resp.contains("220"), "expected measured width 220, got: {geom_resp}");
+
+    let diag_resp = send_rpc(r#"{"jsonrpc":"2.0","method":"fyre.getDiagnostics","params":{}}"#);
+    assert!(
+        diag_resp.contains("Sample diagnostic for MCP test"),
+        "expected real diagnostics JSON, got: {diag_resp}"
+    );
+
+    // Payload > 12 KiB (> old 8 KiB buffer!) MUST be read in full via Content-Length.
+    let big_str = "x".repeat(12_000);
+    let big_req = format!(
+        r#"{{"jsonrpc":"2.0","method":"fyre.invokeFunction","params":{{"name":"echo.len","arg":{{"blob":"{big_str}"}}}}}}"#
+    );
+    let big_resp = send_rpc(&big_req);
+    assert!(big_resp.contains("\"len\":12011"), "expected full >8KiB body parsed, got: {big_resp}");
+
+    engine.stop_devtools();
 }

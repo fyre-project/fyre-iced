@@ -12,5 +12,5 @@ pub use app::{
 };
 pub use controller::ShowcaseController;
 pub use fixtures::{FYRE_MARK_SVG, ICED_VSS, TOKENS_VSS, route_vml, vml_benchmark};
-pub use inspector::{InspectorTab, view_source_inspector};
+pub use inspector::{InspectorTab, highlight_vml_line, view_source_inspector};
 pub use routes::{SHOWCASE_ROUTES, ShowcaseRoute, find_route};

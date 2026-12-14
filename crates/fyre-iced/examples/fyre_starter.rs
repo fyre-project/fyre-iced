@@ -10,13 +10,15 @@
 use std::env;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use fyre_bridge::{
-    FyreClientProfile, FyreNodeId, LocalVmlMockHost, RenderOp, VSS_MEDIA_TYPE, crane_mock_version,
+    FyreClientProfile, FyreHost, FyreNodeId, LocalVmlMockHost, RenderOp, VSS_MEDIA_TYPE,
+    crane_mock_version,
 };
 use fyre_iced::{FyreEngine, FyreMessage};
 use iced::widget::{container, text};
-use iced::{Background, Border, Color, Element, Padding, Task, Theme};
+use iced::{Background, Border, Color, Element, Padding, Subscription, Task, Theme};
 
 const STARTER_VSS: &str = r#"
 .starter-shell { padding(24); spacing(14); width(fill); }
@@ -41,6 +43,12 @@ const STARTER_VML: &str = r#"<!doctype iced+vml>
   </body>
 </vml>"#;
 
+#[derive(Debug, Clone)]
+enum StarterMessage {
+    Fyre(FyreMessage),
+    Quit,
+}
+
 struct StarterApp {
     engine: FyreEngine<LocalVmlMockHost>,
     tab_id: fyre_bridge::FyreTabId,
@@ -48,7 +56,7 @@ struct StarterApp {
 }
 
 impl StarterApp {
-    fn boot() -> (Self, Task<FyreMessage>) {
+    fn boot() -> (Self, Task<StarterMessage>) {
         let mut engine = FyreEngine::with_local_mock(FyreClientProfile::cosmic_wayland());
 
         // 1. Register a custom PascalCase view before `engine.start()`.
@@ -95,39 +103,79 @@ impl StarterApp {
         assert!(manifest.modifiers.iter().any(|m| m == "glow"));
 
         let tab_id = engine.open_tab(Some("/"));
-        (Self { engine, tab_id, clicks: 0 }, Task::none())
+        let init_task = engine.drain_iced_tasks().map(StarterMessage::Fyre);
+        (Self { engine, tab_id, clicks: 0 }, init_task)
     }
 
-    fn update(&mut self, msg: FyreMessage) -> Task<FyreMessage> {
-        if let FyreMessage::Activate(nid) = msg
-            && self
-                .engine
-                .tab(self.tab_id)
-                .and_then(|s| s.store.node(nid))
-                .and_then(|n| n.attr("id"))
-                == Some("starter-btn")
+    fn subscription(&self) -> Subscription<StarterMessage> {
+        let mut subs = Vec::with_capacity(3);
+        subs.push(iced::window::resize_events().map(|(_id, size)| {
+            StarterMessage::Fyre(FyreMessage::WindowResized {
+                width: size.width,
+                height: size.height,
+            })
+        }));
+        if !self.engine.host().client_profile().reduced_motion
+            && self.engine.has_active_animations()
         {
-            self.clicks += 1;
-            if let Some(txt_id) = self.engine.tab(self.tab_id).and_then(|s| {
-                let el = s.store.find_by_attr_id("starter-count")?;
-                s.store.node(el)?.child_ids.first().copied()
-            }) {
-                let _ = self.engine.host_mut().emit_ops(
-                    self.tab_id,
-                    vec![RenderOp::SetText {
-                        node_id: txt_id,
-                        text: format!("Clicks: {}", self.clicks),
-                    }],
-                );
-                self.engine.poll_host_events();
-            }
-            return Task::none();
+            subs.push(
+                iced::time::every(Duration::from_millis(33))
+                    .map(|_| StarterMessage::Fyre(FyreMessage::AnimationTick)),
+            );
         }
-        self.engine.handle_message(msg)
+        subs.push(iced::keyboard::listen().filter_map(|event| match event {
+            iced::keyboard::Event::KeyPressed { key, modifiers, .. } if modifiers.command() => {
+                match key.as_ref() {
+                    iced::keyboard::Key::Character("q" | "Q") => Some(StarterMessage::Quit),
+                    iced::keyboard::Key::Character("[") => {
+                        Some(StarterMessage::Fyre(FyreMessage::GoBack))
+                    }
+                    iced::keyboard::Key::Character("]") => {
+                        Some(StarterMessage::Fyre(FyreMessage::GoForward))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }));
+        Subscription::batch(subs)
     }
 
-    fn view(&self) -> Element<'_, FyreMessage> {
-        self.engine.view()
+    fn update(&mut self, msg: StarterMessage) -> Task<StarterMessage> {
+        match msg {
+            StarterMessage::Quit => iced::exit(),
+            StarterMessage::Fyre(fyre_msg) => {
+                if let FyreMessage::Activate(nid) = fyre_msg
+                    && self
+                        .engine
+                        .tab(self.tab_id)
+                        .and_then(|s| s.store.node(nid))
+                        .and_then(|n| n.attr("id"))
+                        == Some("starter-btn")
+                {
+                    self.clicks += 1;
+                    if let Some(txt_id) = self.engine.tab(self.tab_id).and_then(|s| {
+                        let el = s.store.find_by_attr_id("starter-count")?;
+                        s.store.node(el)?.child_ids.first().copied()
+                    }) {
+                        let _ = self.engine.host_mut().emit_ops(
+                            self.tab_id,
+                            vec![RenderOp::SetText {
+                                node_id: txt_id,
+                                text: format!("Clicks: {}", self.clicks),
+                            }],
+                        );
+                        self.engine.poll_host_events();
+                    }
+                    return self.engine.drain_iced_tasks().map(StarterMessage::Fyre);
+                }
+                self.engine.handle_message(fyre_msg).map(StarterMessage::Fyre)
+            }
+        }
+    }
+
+    fn view(&self) -> Element<'_, StarterMessage> {
+        self.engine.view().map(StarterMessage::Fyre)
     }
 }
 
@@ -144,7 +192,7 @@ fn main() -> ExitCode {
             .tab(tab_id)
             .and_then(|s| s.store.find_by_attr_id("starter-btn"))
             .expect("starter-btn mounted");
-        let _ = app.update(FyreMessage::Activate(btn_id));
+        let _ = app.update(StarterMessage::Fyre(FyreMessage::Activate(btn_id)));
         assert_eq!(app.clicks, 1);
         assert!(
             app.engine.diagnostics().entries().is_empty(),
@@ -162,6 +210,7 @@ fn main() -> ExitCode {
     match iced::application(StarterApp::boot, StarterApp::update, StarterApp::view)
         .title("Fyre Iced Starter")
         .theme(Theme::Dark)
+        .subscription(StarterApp::subscription)
         .window_size((720.0, 420.0))
         .run()
     {

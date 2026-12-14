@@ -24,13 +24,16 @@ impl InspectorTab {
     }
 }
 
-/// Renders the 3-tab syntax-highlighted Source Inspector pane with a Copy button.
+/// Renders the 3-tab syntax-highlighted Source Inspector pane with a Copy button
+/// and both vertical and horizontal scrolling.
+#[allow(clippy::too_many_arguments)]
 pub fn view_source_inspector<'a, Message: Clone + 'a>(
     active_tab: InspectorTab,
     vml_source: &'a str,
     iced_vss: &'a str,
     tokens_vss: &'a str,
     copied_feedback: bool,
+    pane_width: f32,
     on_select_tab: impl Fn(InspectorTab) -> Message + 'a,
     on_copy: Message,
 ) -> Element<'a, Message> {
@@ -44,7 +47,9 @@ pub fn view_source_inspector<'a, Message: Clone + 'a>(
             .on_press(on_copy),
     ]
     .spacing(6)
-    .align_y(Alignment::Center);
+    .align_y(Alignment::Center)
+    .wrap()
+    .vertical_spacing(6);
 
     let active_src = match active_tab {
         InspectorTab::Vml => vml_source,
@@ -68,12 +73,17 @@ pub fn view_source_inspector<'a, Message: Clone + 'a>(
                 rich_text::<(), Message, iced::Theme, iced::Renderer>(spans)
                     .size(12)
                     .font(Font::MONOSPACE)
+                    .wrapping(text::Wrapping::None)
                     .into();
             row![num, code_el].spacing(4).into()
         })
         .collect();
 
     let body = scrollable(column(highlighted_lines).spacing(2).padding(8))
+        .direction(scrollable::Direction::Both {
+            vertical: scrollable::Scrollbar::default(),
+            horizontal: scrollable::Scrollbar::default(),
+        })
         .width(Length::Fill)
         .height(Length::Fill);
 
@@ -88,7 +98,7 @@ pub fn view_source_inspector<'a, Message: Clone + 'a>(
         .width(Length::Fill)
         .height(Length::Fill),
     )
-    .width(Length::Fixed(430.0))
+    .width(Length::Fixed(pane_width.clamp(280.0, 430.0)))
     .height(Length::Fill)
     .padding(12)
     .style(|_| container::Style {
@@ -111,7 +121,9 @@ fn tab_button<'a, Message: Clone + 'a>(
         .into()
 }
 
-fn highlight_vml_line<'a>(line: &'a str) -> Vec<iced::widget::text::Span<'a, (), Font>> {
+/// Highlights a single VML source line into colored Iced text spans (100% UTF-8 safe).
+#[must_use]
+pub fn highlight_vml_line<'a>(line: &'a str) -> Vec<iced::widget::text::Span<'a, (), Font>> {
     let tag_color = Color::from_rgb8(56, 189, 248);
     let attr_color = Color::from_rgb8(251, 191, 36);
     let str_color = Color::from_rgb8(74, 222, 128);
@@ -155,7 +167,8 @@ fn highlight_vml_line<'a>(line: &'a str) -> Vec<iced::widget::text::Span<'a, (),
                     out.push(span(&line[a_start..i]).color(attr_color));
                 } else {
                     let p_start = i;
-                    i += 1;
+                    let ch_len = line[i..].chars().next().map_or(1, char::len_utf8);
+                    i += ch_len;
                     out.push(span(&line[p_start..i]).color(punct_color));
                 }
             }
@@ -197,4 +210,24 @@ fn highlight_vss_line<'a>(line: &'a str) -> Vec<iced::widget::text::Span<'a, (),
         text_color
     };
     vec![span(if line.is_empty() { " " } else { line }).color(color)]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::highlight_vml_line;
+
+    #[test]
+    fn highlight_vml_line_handles_multibyte_utf8_inside_and_outside_tags() {
+        let samples = [
+            r#"<Badge tone="success">🔥 iced · crane-mock — 日本語</Badge>"#,
+            r#"<Card ·="🚀" 🔥="✨" 🌈>Café — résumé — 中文</Card>"#,
+            r#"<Text title=🔥 data-note=©>Multi-byte emojis: 🚀🎉🦊</Text>"#,
+            r#"<Button ·>Click 🦀</Button>"#,
+        ];
+        for sample in samples {
+            let spans = highlight_vml_line(sample);
+            let reconstructed: String = spans.iter().map(|s| s.text.as_ref()).collect();
+            assert_eq!(reconstructed, sample);
+        }
+    }
 }

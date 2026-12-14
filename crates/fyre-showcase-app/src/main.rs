@@ -89,6 +89,7 @@ fn main() -> ExitCode {
     match iced::application(boot, ShowcaseApp::update, ShowcaseApp::view)
         .title(ShowcaseApp::title)
         .theme(ShowcaseApp::theme)
+        .subscription(ShowcaseApp::subscription)
         .window_size((1280.0, 820.0))
         .run()
     {

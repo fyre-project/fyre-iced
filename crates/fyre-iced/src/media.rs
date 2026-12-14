@@ -2,10 +2,10 @@
 //! implementing `SPEC.md` §10.1–§10.2.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use fyre_bridge::{
     FyreDiagnostic, FyreFontDisplay, FyreFontFacePayload, FyreFontStyle, FyreInputEvent,
@@ -77,6 +77,32 @@ impl std::fmt::Debug for FyreFontRegistry {
     }
 }
 
+/// Bounded font-family interner (`<= 256` distinct custom families) for `iced::Font::with_name`.
+const MAX_INTERNED_FONT_FAMILIES: usize = 256;
+
+static FONT_FAMILY_INTERNER: LazyLock<Mutex<HashMap<String, &'static str>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Interns a custom `<FontFace>` family name into a `&'static str` suitable for
+/// `iced::Font::with_name(...)`, bounded to [`MAX_INTERNED_FONT_FAMILIES`] entries.
+#[must_use]
+pub fn intern_font_family(family: &str) -> Option<&'static str> {
+    let trimmed = family.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut map = FONT_FAMILY_INTERNER.lock().ok()?;
+    if let Some(&existing) = map.get(trimmed) {
+        return Some(existing);
+    }
+    if map.len() >= MAX_INTERNED_FONT_FAMILIES {
+        return None;
+    }
+    let leaked: &'static str = Box::leak(trimmed.to_owned().into_boxed_str());
+    map.insert(trimmed.to_owned(), leaked);
+    Some(leaked)
+}
+
 impl FyreFontRegistry {
     #[must_use]
     pub fn new() -> Self {
@@ -87,6 +113,24 @@ impl FyreFontRegistry {
         if let Ok(mut g) = self.fetcher.lock() {
             *g = fetcher;
         }
+    }
+
+    #[must_use]
+    pub fn fetcher(&self) -> Option<Arc<dyn FyreFontResourceFetcher>> {
+        self.fetcher.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// Returns `true` when `payload` references a remote URL that requires asynchronous fetching
+    /// rather than inline base64/`data:` bytes.
+    #[must_use]
+    pub fn needs_remote_fetch(payload: &FyreFontFacePayload) -> bool {
+        if payload.data.is_some() {
+            return false;
+        }
+        payload.source_url.as_deref().is_some_and(|u| {
+            let trimmed = u.trim();
+            !trimmed.is_empty() && !trimmed.starts_with("data:")
+        })
     }
 
     pub fn set_disk_cache_dir(&self, dir: Option<PathBuf>) {
@@ -109,14 +153,12 @@ impl FyreFontRegistry {
         payload: &FyreFontFacePayload,
         originating_node: Option<FyreNodeId>,
     ) -> FontLoadOutcome {
-        let mut diagnostics = Vec::new();
         let raw_bytes = match self.resolve_font_bytes(payload) {
             Ok(b) => b,
             Err(msg) => {
-                diagnostics.push(build_font_diag(diag_codes::FONT_LOAD, msg, originating_node));
                 return FontLoadOutcome {
                     loaded_bytes: None,
-                    diagnostics,
+                    diagnostics: vec![build_font_diag(diag_codes::FONT_LOAD, msg, originating_node)],
                     lifecycle_event: originating_node.map(|nid| FyreInputEvent::CustomEvent {
                         node_id: nid,
                         name: "error".to_owned(),
@@ -128,6 +170,18 @@ impl FyreFontRegistry {
                 };
             }
         };
+        self.register_font_bytes(payload, raw_bytes, originating_node)
+    }
+
+    /// Validates and registers already-fetched raw font bytes (used by both inline `data:`
+    /// payloads and non-blocking async [`FyreFontResourceFetcher`] completions).
+    pub fn register_font_bytes(
+        &self,
+        payload: &FyreFontFacePayload,
+        raw_bytes: Vec<u8>,
+        originating_node: Option<FyreNodeId>,
+    ) -> FontLoadOutcome {
+        let mut diagnostics = Vec::new();
 
         if raw_bytes.len() > MAX_FONT_BYTES {
             diagnostics.push(build_font_diag(
@@ -204,6 +258,7 @@ impl FyreFontRegistry {
             let _ = fs::write(dir.join(format!("{key}.sfnt")), &raw_bytes);
         }
 
+        let _ = intern_font_family(&payload.family);
         let face = RegisteredFontFace {
             family: payload.family.clone(),
             weight: payload.weight.clamp(100, 900),
@@ -350,6 +405,8 @@ impl ImageLru {
 pub struct FyreImageLoader {
     cache: Arc<Mutex<ImageLru>>,
     fetcher: Arc<Mutex<Option<Arc<dyn FyreImageResourceFetcher>>>>,
+    pending_fetches: Arc<Mutex<Vec<String>>>,
+    in_flight: Arc<Mutex<HashSet<String>>>,
 }
 
 impl std::fmt::Debug for FyreImageLoader {
@@ -372,6 +429,8 @@ impl FyreImageLoader {
         Self {
             cache: Arc::new(Mutex::new(ImageLru::new(capacity))),
             fetcher: Arc::new(Mutex::new(None)),
+            pending_fetches: Arc::new(Mutex::new(Vec::new())),
+            in_flight: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -382,6 +441,11 @@ impl FyreImageLoader {
     }
 
     #[must_use]
+    pub fn fetcher(&self) -> Option<Arc<dyn FyreImageResourceFetcher>> {
+        self.fetcher.lock().ok().and_then(|g| g.clone())
+    }
+
+    #[must_use]
     pub fn cached_count(&self) -> usize {
         self.cache.lock().map(|g| g.len()).unwrap_or(0)
     }
@@ -389,6 +453,12 @@ impl FyreImageLoader {
     /// Clears decoded image cache on memory pressure (`SPEC.md` §4.4).
     pub fn clear_cache(&self) {
         if let Ok(mut g) = self.cache.lock() {
+            g.clear();
+        }
+        if let Ok(mut g) = self.pending_fetches.lock() {
+            g.clear();
+        }
+        if let Ok(mut g) = self.in_flight.lock() {
             g.clear();
         }
     }
@@ -411,7 +481,54 @@ impl FyreImageLoader {
         }
     }
 
-    /// Resolves `url` from the bounded LRU cache, `data:image/*` URI, or pluggable fetcher.
+    /// Non-blocking resolution safe to call inside `view()`: reads LRU cache and inline
+    /// `data:image/*` URIs, and queues any cache-miss remote URLs for background `Task` fetching
+    /// without ever blocking the UI thread.
+    #[must_use]
+    pub fn resolve_non_blocking(&self, url: &str) -> AsyncImagePhase {
+        if let Ok(mut g) = self.cache.lock()
+            && let Some(hit) = g.get(url)
+        {
+            return hit;
+        }
+        if url.starts_with("data:image/") {
+            return self.resolve_data_uri(url);
+        }
+        if self.fetcher().is_some()
+            && let Ok(mut flight) = self.in_flight.lock()
+            && flight.insert(url.to_owned())
+            && let Ok(mut queue) = self.pending_fetches.lock()
+        {
+            queue.push(url.to_owned());
+        }
+        AsyncImagePhase::Empty
+    }
+
+    /// Drains remote image URLs queued during `view()` for non-blocking Iced `Task` execution.
+    pub fn take_pending_fetches(&self) -> Vec<String> {
+        self.pending_fetches
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default()
+    }
+
+    /// Completes an asynchronous fetch started from [`Self::take_pending_fetches`].
+    pub fn complete_fetch(&self, url: String, phase: AsyncImagePhase) {
+        if let Ok(mut flight) = self.in_flight.lock() {
+            flight.remove(&url);
+        }
+        if let Ok(mut g) = self.cache.lock() {
+            g.insert(url, phase);
+        }
+    }
+
+    /// Validates raw downloaded image bytes (size & 4,096px bomb check) off the UI thread.
+    #[must_use]
+    pub fn decode_fetched_bytes(bytes: Vec<u8>) -> AsyncImagePhase {
+        validate_and_wrap_image_bytes(bytes)
+    }
+
+    /// Resolves `url` synchronously from the bounded LRU cache, `data:image/*` URI, or pluggable fetcher.
     #[must_use]
     pub fn resolve(&self, url: &str) -> AsyncImagePhase {
         if let Ok(mut g) = self.cache.lock()
@@ -420,24 +537,9 @@ impl FyreImageLoader {
             return hit;
         }
         if url.starts_with("data:image/") {
-            if let Some((_, b64)) = url.split_once("base64,")
-                && let Some(bytes) = decode_base64(b64)
-            {
-                let phase = validate_and_wrap_image_bytes(bytes);
-                if let Ok(mut g) = self.cache.lock() {
-                    g.insert(url.to_owned(), phase.clone());
-                }
-                return phase;
-            }
-            let fail = AsyncImagePhase::Failure("Invalid data:image/* payload".to_owned());
-            if let Ok(mut g) = self.cache.lock() {
-                g.insert(url.to_owned(), fail.clone());
-            }
-            return fail;
+            return self.resolve_data_uri(url);
         }
-        if let Ok(guard) = self.fetcher.lock()
-            && let Some(ref fetcher) = *guard
-        {
+        if let Some(fetcher) = self.fetcher() {
             let phase = match fetcher.fetch_image_data(url, MAX_IMAGE_BYTES) {
                 Ok(res) => validate_and_wrap_image_bytes(res.data),
                 Err(err) => AsyncImagePhase::Failure(err),
@@ -448,6 +550,23 @@ impl FyreImageLoader {
             return phase;
         }
         AsyncImagePhase::Empty
+    }
+
+    fn resolve_data_uri(&self, url: &str) -> AsyncImagePhase {
+        if let Some((_, b64)) = url.split_once("base64,")
+            && let Some(bytes) = decode_base64(b64)
+        {
+            let phase = validate_and_wrap_image_bytes(bytes);
+            if let Ok(mut g) = self.cache.lock() {
+                g.insert(url.to_owned(), phase.clone());
+            }
+            return phase;
+        }
+        let fail = AsyncImagePhase::Failure("Invalid data:image/* payload".to_owned());
+        if let Ok(mut g) = self.cache.lock() {
+            g.insert(url.to_owned(), fail.clone());
+        }
+        fail
     }
 }
 

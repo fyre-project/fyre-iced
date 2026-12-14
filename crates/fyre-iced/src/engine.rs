@@ -3,26 +3,32 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex};
 
 use fyre_bridge::{
     FyreCapabilityProvider, FyreClientProfile, FyreColorScheme, FyreConnectionState,
     FyreControlState, FyreCssEnv, FyreDeepLinkRouter, FyreDevToolsInfo, FyreDevToolsOptions,
     FyreDiagnostic, FyreDiagnosticLog, FyreDialectManifest, FyreDialogKind, FyreDialogResponse,
-    FyreElementDefinitionSpec, FyreHost, FyreHostEvent, FyreInputEvent, FyreLifecyclePresentation,
-    FyreLifecycleTemplate, FyreLifecycleTemplateKind, FyreLifecycleTemplateTier,
-    FyreMemoryPressureLevel, FyreNavigationEvent, FyreNodeId, FyrePresentationHint,
-    FyreReachabilityState, FyreScrollAnchor, FyreTabId, FyreUserPreferences,
-    FyreViewportMetrics, GeometrySnapshot, LocalVmlMockHost, diag_codes, validate_custom_event_json,
+    FyreElementDefinitionSpec, FyreFontFacePayload, FyreHost, FyreHostEvent, FyreInputEvent,
+    FyreLifecyclePresentation, FyreLifecycleTemplate, FyreLifecycleTemplateKind,
+    FyreLifecycleTemplateTier, FyreMemoryPressureLevel, FyreNavigationEvent, FyreNodeId,
+    FyreNodeKind, FyrePresentationHint, FyreReachabilityState, FyreScrollAnchor, FyreTabId,
+    FyreUserPreferences, FyreViewportMetrics, GeometrySnapshot, LocalVmlMockHost, diag_codes,
+    validate_custom_event_json,
 };
-use iced::widget::{button, column, container, operation, row, stack, text, text_input};
-use iced::{Alignment, Background, Border, Color, Element, Length, Padding, Task};
+use iced::widget::{
+    button, column, container, opaque, operation, row, rule, scrollable, space, stack, text,
+    text_input,
+};
+use iced::{Alignment, Background, Border, Color, Element, Length, Padding, Shadow, Task, Vector};
 
 use crate::capabilities::{IcedClipboardCapability, IcedFilePickerCapability, IcedShareCapability};
-use crate::media::{FyreFontRegistry, FyreImageLoader};
+use crate::media::{
+    AsyncImagePhase, FyreFontRegistry, FyreImageLoader, MAX_FONT_BYTES, MAX_IMAGE_BYTES,
+};
 use crate::message::{FyreLifecycleContext, FyreMessage};
-use crate::navigation::{FyreWindowCoordinator, ModalStyle, NavigationCoordinator};
+use crate::navigation::{FyreWindowCoordinator, NavigationCoordinator};
 use crate::registry::{
     CustomViewBuilder, FyreElementRegistry, NativeFunctionHandler, ThrowingCustomViewBuilder,
 };
@@ -71,10 +77,13 @@ pub struct FyreTabSession {
     pub geometry: Arc<GeometrySnapshot>,
     pub connection_state: FyreConnectionState,
     pub active_lifecycle: Option<(FyreLifecycleTemplate, FyreLifecycleTemplateTier)>,
+    pub lifecycle_store: Option<FyreNodeStore>,
+    pub lifecycle_render_state: FyreRenderState,
     pub lifecycle_context: FyreLifecycleContext,
     pub render_state: FyreRenderState,
     pub last_failed_url: Option<String>,
     pub dialog_prompt_draft: String,
+    last_render_diagnostics: Mutex<Vec<FyreDiagnostic>>,
     focus_echo_guard: Option<Option<FyreNodeId>>,
 }
 
@@ -84,6 +93,9 @@ impl FyreTabSession {
         let mut render_state = FyreRenderState::new();
         render_state.dark_theme = dark_theme;
         render_state.reduced_motion = reduced_motion;
+        let mut lifecycle_render_state = FyreRenderState::new();
+        lifecycle_render_state.dark_theme = dark_theme;
+        lifecycle_render_state.reduced_motion = reduced_motion;
         Self {
             tab_id,
             store: FyreNodeStore::new(),
@@ -91,13 +103,61 @@ impl FyreTabSession {
             geometry: Arc::new(GeometrySnapshot::new()),
             connection_state: FyreConnectionState::Launch,
             active_lifecycle: None,
+            lifecycle_store: None,
+            lifecycle_render_state,
             lifecycle_context: FyreLifecycleContext::default(),
             render_state,
             last_failed_url: None,
             dialog_prompt_draft: String::new(),
+            last_render_diagnostics: Mutex::new(Vec::new()),
             focus_echo_guard: None,
         }
     }
+
+    /// Updates the active `<head>` / tiered lifecycle template and builds its cached
+    /// [`FyreNodeStore`] + [`FyreRenderState`] so `view_tab()` renders the real VML template tree.
+    pub fn set_active_lifecycle(
+        &mut self,
+        active: Option<(FyreLifecycleTemplate, FyreLifecycleTemplateTier)>,
+    ) {
+        if let Some((ref tpl, _)) = active {
+            let mut tpl_store = FyreNodeStore::new();
+            let commit = fyre_bridge::RenderCommit {
+                tab_id: self.tab_id,
+                sequence: 1,
+                timestamp_ns: 0,
+                style_table: Vec::new(),
+                ops: vec![fyre_bridge::RenderOp::ResetDocument { root: tpl.root.clone() }],
+                diagnostics: Vec::new(),
+            };
+            let _ = tpl_store.apply_commit(&commit, None);
+            self.lifecycle_render_state.dark_theme = self.render_state.dark_theme;
+            self.lifecycle_render_state.reduced_motion = self.render_state.reduced_motion;
+            self.lifecycle_render_state.sync_from_store(&tpl_store);
+            self.lifecycle_store = Some(tpl_store);
+        } else {
+            self.lifecycle_store = None;
+        }
+        self.active_lifecycle = active;
+    }
+
+    /// Returns render-time diagnostics captured during the most recent `view_tab()` pass.
+    #[must_use]
+    pub fn last_render_diagnostics(&self) -> Vec<FyreDiagnostic> {
+        self.last_render_diagnostics
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+}
+
+#[cfg(debug_assertions)]
+#[derive(Default)]
+struct DevToolsInspectSnapshot {
+    tree_json: String,
+    diagnostics_json: String,
+    geometry: Option<Arc<GeometrySnapshot>>,
+    node_ids: Vec<FyreNodeId>,
 }
 
 /// Main Layer-2 Fyre Iced runtime engine coordinating host, registries, tabs, media,
@@ -119,10 +179,13 @@ pub struct FyreEngine<H: FyreHost = LocalVmlMockHost> {
     tabs: BTreeMap<FyreTabId, FyreTabSession>,
     active_tab: Option<FyreTabId>,
     pending_font_loads: Vec<(String, Cow<'static, [u8]>)>,
+    pending_font_fetches: Vec<(FyreTabId, FyreFontFacePayload)>,
     pending_focus_ops: Vec<FyreNodeId>,
     pending_scroll_ops: Vec<PendingScrollCommand>,
     #[cfg(debug_assertions)]
     devtools_server: Option<crate::devtools::DevToolsServer>,
+    #[cfg(debug_assertions)]
+    devtools_inspect: Arc<Mutex<DevToolsInspectSnapshot>>,
     #[cfg(debug_assertions)]
     debug_overlay_expanded: bool,
 }
@@ -166,10 +229,18 @@ impl<H: FyreHost> FyreEngine<H> {
             tabs: BTreeMap::new(),
             active_tab: None,
             pending_font_loads: Vec::new(),
+            pending_font_fetches: Vec::new(),
             pending_focus_ops: Vec::new(),
             pending_scroll_ops: Vec::new(),
             #[cfg(debug_assertions)]
             devtools_server: None,
+            #[cfg(debug_assertions)]
+            devtools_inspect: Arc::new(Mutex::new(DevToolsInspectSnapshot {
+                tree_json: "null".to_owned(),
+                diagnostics_json: "[]".to_owned(),
+                geometry: None,
+                node_ids: Vec::new(),
+            })),
             #[cfg(debug_assertions)]
             debug_overlay_expanded: false,
         }
@@ -361,6 +432,34 @@ impl<H: FyreHost> FyreEngine<H> {
         self.active_tab.and_then(|id| self.tabs.get(&id))
     }
 
+    /// Returns `true` when the active tab contains mounted animated widgets (e.g. `<PhaseAnimator>`,
+    /// `<KeyframeAnimator>`, indeterminate `<ProgressView>`, or animated `<Canvas mode="chart">`).
+    #[must_use]
+    pub fn has_active_animations(&self) -> bool {
+        self.active_session().is_some_and(|s| {
+            s.render_state.has_active_animations
+                || (s.lifecycle_store.is_some() && s.lifecycle_render_state.has_active_animations)
+        })
+    }
+
+    /// Returns merged host + most-recent render diagnostics (deduplicated) for live telemetry.
+    #[must_use]
+    pub fn live_diagnostics(&self) -> Vec<FyreDiagnostic> {
+        let mut combined: Vec<FyreDiagnostic> = self.diagnostics.entries().to_vec();
+        if let Some(session) = self.active_session() {
+            for d in session.last_render_diagnostics() {
+                if !combined.iter().any(|existing| {
+                    existing.code == d.code
+                        && existing.node_id == d.node_id
+                        && existing.message == d.message
+                }) {
+                    combined.push(d);
+                }
+            }
+        }
+        combined
+    }
+
     // ---- Tab & Navigation Control ----
 
     pub fn open_tab(&mut self, initial_url: Option<&str>) -> FyreTabId {
@@ -462,6 +561,10 @@ impl<H: FyreHost> FyreEngine<H> {
         for session in self.tabs.values_mut() {
             session.render_state.dark_theme = dark;
             session.render_state.reduced_motion = reduced;
+            session.render_state.clear_canvas_caches();
+            session.lifecycle_render_state.dark_theme = dark;
+            session.lifecycle_render_state.reduced_motion = reduced;
+            session.lifecycle_render_state.clear_canvas_caches();
         }
         self.host.set_client_profile(profile);
         self.host.set_preferences(FyreUserPreferences {
@@ -539,18 +642,39 @@ impl<H: FyreHost> FyreEngine<H> {
         let info = self.host.start_devtools(options)?;
         #[cfg(debug_assertions)]
         if options.enabled && options.enable_mcp {
+            self.sync_devtools_snapshot();
             let manifest_json = LocalVmlMockHost::dialect_manifest_to_json(
                 &self.registry.build_dialect_manifest(),
             )
             .unwrap_or_else(|| "{}".to_owned());
             let cap_reg = self.registry.capability_registry().clone();
             let fn_hook = self.registry.build_native_function_hook();
+            let inspect = Arc::clone(&self.devtools_inspect);
             let dispatcher: crate::devtools::McpToolDispatcher =
                 Arc::new(move |method, params| match method {
                     "fyre.getManifest" => Ok(manifest_json.clone()),
-                    "fyre.getTree" => Ok("{\"status\":\"ok\"}".to_owned()),
-                    "fyre.getGeometry" => Ok("{\"status\":\"ok\"}".to_owned()),
-                    "fyre.getDiagnostics" => Ok("[]".to_owned()),
+                    "fyre.getTree" => Ok(inspect
+                        .lock()
+                        .map(|g| g.tree_json.clone())
+                        .unwrap_or_else(|_| "null".to_owned())),
+                    "fyre.getGeometry" => {
+                        let req_node_id = fyre_bridge::JsonValue::parse(params)
+                            .ok()
+                            .and_then(|v| v.get("nodeId").and_then(fyre_bridge::JsonValue::as_u64))
+                            .map(FyreNodeId);
+                        let guard = inspect
+                            .lock()
+                            .map_err(|_| "DevTools inspect lock poisoned".to_owned())?;
+                        Ok(serialize_geometry_json(
+                            guard.geometry.as_deref(),
+                            &guard.node_ids,
+                            req_node_id,
+                        ))
+                    }
+                    "fyre.getDiagnostics" => Ok(inspect
+                        .lock()
+                        .map(|g| g.diagnostics_json.clone())
+                        .unwrap_or_else(|_| "[]".to_owned())),
                     "fyre.invokeCapability" => {
                         let parsed = fyre_bridge::JsonValue::parse(params)?;
                         let cap_id = parsed.get("id").and_then(|v| v.as_str()).unwrap_or("");
@@ -582,6 +706,29 @@ impl<H: FyreHost> FyreEngine<H> {
             }
         }
         Ok(info)
+    }
+
+    #[cfg(debug_assertions)]
+    #[must_use]
+    pub fn devtools_mcp_port(&self) -> Option<u16> {
+        self.devtools_server.as_ref().map(crate::devtools::DevToolsServer::port)
+    }
+
+    #[cfg(debug_assertions)]
+    fn sync_devtools_snapshot(&self) {
+        let Ok(mut snap) = self.devtools_inspect.lock() else {
+            return;
+        };
+        if let Some(session) = self.active_session() {
+            snap.tree_json = serialize_store_tree_json(&session.store);
+            snap.geometry = Some(Arc::clone(&session.geometry));
+            snap.node_ids = session.store.pre_order_ids();
+        } else {
+            snap.tree_json = "null".to_owned();
+            snap.geometry = None;
+            snap.node_ids.clear();
+        }
+        snap.diagnostics_json = serialize_diagnostics_json(&self.live_diagnostics());
     }
 
     pub fn stop_devtools(&mut self) {
@@ -645,6 +792,7 @@ impl<H: FyreHost> FyreEngine<H> {
                         } else if matches!(nav, FyreNavigationEvent::Committed { .. }) {
                             session.last_failed_url = None;
                             session.lifecycle_context = FyreLifecycleContext::default();
+                            session.set_active_lifecycle(None);
                         }
                         if let Some(diag) =
                             session.navigation.apply_navigation_event(&nav, has_body, outgoing)
@@ -679,20 +827,25 @@ impl<H: FyreHost> FyreEngine<H> {
                 }
                 FyreHostEvent::LifecycleTemplateChanged { tab_id, active } => {
                     if let Some(session) = self.tabs.get_mut(&tab_id) {
-                        session.active_lifecycle = active;
+                        session.set_active_lifecycle(active);
                     }
                 }
                 FyreHostEvent::Console(msg) => {
                     self.diagnostics.record(msg.to_diagnostic());
                 }
                 FyreHostEvent::FontFace { tab_id, font } => {
-                    let outcome = self.fonts.register_font_face(&font, None);
-                    self.diagnostics.record_all(outcome.diagnostics);
-                    if let Some(bytes) = outcome.loaded_bytes {
-                        self.pending_font_loads.push((font.family, bytes));
-                    }
-                    if let Some(ev) = outcome.lifecycle_event {
-                        self.host.dispatch_input(tab_id, ev);
+                    if FyreFontRegistry::needs_remote_fetch(&font) && self.fonts.fetcher().is_some()
+                    {
+                        self.pending_font_fetches.push((tab_id, font));
+                    } else {
+                        let outcome = self.fonts.register_font_face(&font, None);
+                        self.diagnostics.record_all(outcome.diagnostics);
+                        if let Some(bytes) = outcome.loaded_bytes {
+                            self.pending_font_loads.push((font.family, bytes));
+                        }
+                        if let Some(ev) = outcome.lifecycle_event {
+                            self.host.dispatch_input(tab_id, ev);
+                        }
                     }
                 }
                 FyreHostEvent::Diagnostic { diagnostic, .. } => {
@@ -702,6 +855,10 @@ impl<H: FyreHost> FyreEngine<H> {
         }
         for tid in resync_tabs {
             self.host.request_resync(tid);
+        }
+        #[cfg(debug_assertions)]
+        if self.devtools_server.is_some() {
+            self.sync_devtools_snapshot();
         }
     }
 
@@ -766,66 +923,164 @@ impl<H: FyreHost> FyreEngine<H> {
                 }
             }
             FyreMessage::TextInputChanged(node_id, val) => {
-                let state = FyreControlState::text(val);
-                if let Some(s) = self.tabs.get_mut(&tab_id) {
-                    s.store.optimistic_set_control_state(node_id, state.clone());
+                if self.is_node_disabled(tab_id, node_id) {
+                    self.record_disabled_suppression(node_id, "TextInputChanged");
+                } else {
+                    let state = FyreControlState::text(val);
+                    if let Some(s) = self.tabs.get_mut(&tab_id) {
+                        s.store.optimistic_set_control_state(node_id, state.clone());
+                    }
+                    self.host
+                        .dispatch_input(tab_id, FyreInputEvent::EditControl { node_id, state });
                 }
-                self.host.dispatch_input(tab_id, FyreInputEvent::EditControl { node_id, state });
             }
             FyreMessage::TextInputSubmitted(node_id) => {
-                self.host.dispatch_input(
-                    tab_id,
-                    FyreInputEvent::Key {
-                        node_id: Some(node_id),
-                        key: "Enter".to_owned(),
-                        code: "Enter".to_owned(),
-                        is_down: true,
-                        modifiers: 0,
-                    },
-                );
-            }
-            FyreMessage::TextEditorAction(node_id, action) => {
-                let mut new_text = None;
-                if let Some(s) = self.tabs.get_mut(&tab_id)
-                    && let Some((_, content)) = s.render_state.text_editors.get_mut(&node_id)
-                {
-                    content.perform(action);
-                    let txt = content.text();
-                    s.store.optimistic_set_control_state(node_id, FyreControlState::text(txt.clone()));
-                    new_text = Some(txt);
-                }
-                if let Some(txt) = new_text {
+                if self.is_node_disabled(tab_id, node_id) {
+                    self.record_disabled_suppression(node_id, "TextInputSubmitted");
+                } else {
                     self.host.dispatch_input(
                         tab_id,
-                        FyreInputEvent::EditControl {
-                            node_id,
-                            state: FyreControlState::text(txt),
+                        FyreInputEvent::Key {
+                            node_id: Some(node_id),
+                            key: "Enter".to_owned(),
+                            code: "Enter".to_owned(),
+                            is_down: true,
+                            modifiers: 0,
                         },
                     );
                 }
             }
-            FyreMessage::ToggleChanged(node_id, checked) => {
-                let state = FyreControlState::Checked(checked);
-                if let Some(s) = self.tabs.get_mut(&tab_id) {
-                    s.store.optimistic_set_control_state(node_id, state.clone());
+            FyreMessage::TextEditorAction(node_id, action) => {
+                let is_edit = action.is_edit();
+                if is_edit && self.is_node_disabled(tab_id, node_id) {
+                    self.record_disabled_suppression(node_id, "TextEditorAction");
+                } else {
+                    let mut edited_text = None;
+                    if let Some(s) = self.tabs.get_mut(&tab_id)
+                        && let Some((_, content)) = s.render_state.text_editors.get_mut(&node_id)
+                    {
+                        let before = if is_edit { Some(content.text()) } else { None };
+                        content.perform(action);
+                        if is_edit {
+                            let after = content.text();
+                            if before.as_deref() != Some(after.as_str()) {
+                                s.store.optimistic_set_control_state(
+                                    node_id,
+                                    FyreControlState::text(after.clone()),
+                                );
+                                edited_text = Some(after);
+                            }
+                        }
+                    }
+                    // Only emit EditControl on text-mutating Action::Edit(...) actions,
+                    // NEVER on cursor moves, arrow keys, clicks, or selections!
+                    if let Some(txt) = edited_text {
+                        self.host.dispatch_input(
+                            tab_id,
+                            FyreInputEvent::EditControl {
+                                node_id,
+                                state: FyreControlState::text(txt),
+                            },
+                        );
+                    }
                 }
-                self.host.dispatch_input(tab_id, FyreInputEvent::EditControl { node_id, state });
             }
-            FyreMessage::RadioSelected(node_id, val)
-            | FyreMessage::SelectionChanged(node_id, val) => {
-                let state = FyreControlState::selection_single(val);
-                if let Some(s) = self.tabs.get_mut(&tab_id) {
-                    s.store.optimistic_set_control_state(node_id, state.clone());
+            FyreMessage::ToggleChanged(node_id, checked) => {
+                if self.is_node_disabled(tab_id, node_id) {
+                    self.record_disabled_suppression(node_id, "ToggleChanged");
+                } else {
+                    let state = FyreControlState::Checked(checked);
+                    if let Some(s) = self.tabs.get_mut(&tab_id) {
+                        s.store.optimistic_set_control_state(node_id, state.clone());
+                    }
+                    self.host
+                        .dispatch_input(tab_id, FyreInputEvent::EditControl { node_id, state });
                 }
-                self.host.dispatch_input(tab_id, FyreInputEvent::EditControl { node_id, state });
+            }
+            FyreMessage::RadioSelected(node_id, _val) => {
+                if self.is_node_disabled(tab_id, node_id) {
+                    self.record_disabled_suppression(node_id, "RadioSelected");
+                } else {
+                    let mut deselected_siblings: Vec<FyreNodeId> = Vec::new();
+                    if let Some(s) = self.tabs.get_mut(&tab_id) {
+                        let group_key = s
+                            .store
+                            .node(node_id)
+                            .and_then(|n| n.attr("group"))
+                            .filter(|g| !g.trim().is_empty())
+                            .map(str::to_owned);
+                        let parent_id = s.store.node(node_id).and_then(|n| n.parent_id);
+
+                        for cid in s.store.pre_order_ids() {
+                            if cid == node_id {
+                                continue;
+                            }
+                            let Some(other) = s.store.node(cid) else {
+                                continue;
+                            };
+                            if other.kind != FyreNodeKind::Element || other.tag_name != "Radio" {
+                                continue;
+                            }
+                            let same_group = if let Some(ref g) = group_key {
+                                other.attr("group") == Some(g.as_str())
+                            } else {
+                                parent_id.is_some() && other.parent_id == parent_id
+                            };
+                            if same_group {
+                                deselected_siblings.push(cid);
+                            }
+                        }
+
+                        for &sib_id in &deselected_siblings {
+                            s.store.optimistic_set_control_state(
+                                sib_id,
+                                FyreControlState::Checked(false),
+                            );
+                        }
+                        s.store
+                            .optimistic_set_control_state(node_id, FyreControlState::Checked(true));
+                    }
+
+                    for sib_id in deselected_siblings {
+                        self.host.dispatch_input(
+                            tab_id,
+                            FyreInputEvent::EditControl {
+                                node_id: sib_id,
+                                state: FyreControlState::Checked(false),
+                            },
+                        );
+                    }
+                    self.host.dispatch_input(
+                        tab_id,
+                        FyreInputEvent::EditControl {
+                            node_id,
+                            state: FyreControlState::Checked(true),
+                        },
+                    );
+                }
+            }
+            FyreMessage::SelectionChanged(node_id, val) => {
+                if self.is_node_disabled(tab_id, node_id) {
+                    self.record_disabled_suppression(node_id, "SelectionChanged");
+                } else {
+                    let state = FyreControlState::selection_single(val);
+                    if let Some(s) = self.tabs.get_mut(&tab_id) {
+                        s.store.optimistic_set_control_state(node_id, state.clone());
+                    }
+                    self.host
+                        .dispatch_input(tab_id, FyreInputEvent::EditControl { node_id, state });
+                }
             }
             FyreMessage::NumericChanged(node_id, value) => {
-                if value.is_finite() {
+                if self.is_node_disabled(tab_id, node_id) {
+                    self.record_disabled_suppression(node_id, "NumericChanged");
+                } else if value.is_finite() {
                     let state = FyreControlState::numeric(value, None, None, None);
                     if let Some(s) = self.tabs.get_mut(&tab_id) {
                         s.store.optimistic_set_control_state(node_id, state.clone());
                     }
-                    self.host.dispatch_input(tab_id, FyreInputEvent::EditControl { node_id, state });
+                    self.host
+                        .dispatch_input(tab_id, FyreInputEvent::EditControl { node_id, state });
                 }
             }
             FyreMessage::HoverChanged(node_id, is_hovering) => {
@@ -926,7 +1181,7 @@ impl<H: FyreHost> FyreEngine<H> {
                         .is_some_and(|s| s.store.has_rendered_body());
                     if has_body {
                         if let Some(s) = self.tabs.get_mut(&tab_id) {
-                            s.active_lifecycle = None;
+                            s.set_active_lifecycle(None);
                             s.navigation.dismiss_error_banner();
                             s.connection_state = FyreConnectionState::Connected;
                         }
@@ -970,8 +1225,53 @@ impl<H: FyreHost> FyreEngine<H> {
             FyreMessage::AnimationTick => {
                 if let Some(s) = self.tabs.get_mut(&tab_id) {
                     s.render_state.advance_animation_phase();
+                    s.lifecycle_render_state.advance_animation_phase();
+                }
+                return self.drain_iced_tasks();
+            }
+            FyreMessage::AnimationStep => {
+                if let Some(s) = self.tabs.get_mut(&tab_id) {
+                    s.render_state.step_animation_phase();
+                    s.lifecycle_render_state.step_animation_phase();
+                }
+                return self.drain_iced_tasks();
+            }
+            FyreMessage::WindowResized { width, height } => {
+                if width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0 {
+                    let mut prof = self.host.client_profile().clone();
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    {
+                        prof.width = width.round().max(1.0) as u32;
+                        prof.height = height.round().max(1.0) as u32;
+                    }
+                    let metrics = FyreViewportMetrics {
+                        width: f64::from(width),
+                        height: f64::from(height),
+                        scale_factor: prof.scale,
+                        refresh_rate_hz: 60.0,
+                    };
+                    self.set_viewport(tab_id, metrics);
+                    self.set_client_profile(prof);
                 }
             }
+            FyreMessage::FontFetched { tab_id: ftab, payload, result } => match result {
+                Ok(bytes) => {
+                    let outcome = self.fonts.register_font_bytes(&payload, bytes, None);
+                    self.diagnostics.record_all(outcome.diagnostics);
+                    if let Some(loaded) = outcome.loaded_bytes {
+                        self.pending_font_loads.push((payload.family, loaded));
+                    }
+                    if let Some(ev) = outcome.lifecycle_event {
+                        self.host.dispatch_input(ftab, ev);
+                    }
+                }
+                Err(err) => {
+                    self.diagnostics.record(FyreDiagnostic::warning(
+                        diag_codes::FONT_LOAD,
+                        format!("Async font fetch failed for '{}': {err}", payload.family),
+                    ));
+                }
+            },
             FyreMessage::FontLoaded(family, res) => {
                 if let Err(err) = res {
                     self.diagnostics.record(FyreDiagnostic::warning(
@@ -979,6 +1279,9 @@ impl<H: FyreHost> FyreEngine<H> {
                         format!("iced::font::load failed for '{family}': {err:?}"),
                     ));
                 }
+            }
+            FyreMessage::ImageLoaded(url, phase) => {
+                self.images.complete_fetch(url, phase);
             }
             #[cfg(debug_assertions)]
             FyreMessage::ToggleDebugDiagnosticsOverlay => {
@@ -991,11 +1294,76 @@ impl<H: FyreHost> FyreEngine<H> {
         self.drain_iced_tasks()
     }
 
-    /// Converts pending font loads, focus ops, scroll ops, and clipboard writes into Iced [`Task`]s.
+    fn is_node_disabled(&self, tab_id: FyreTabId, node_id: FyreNodeId) -> bool {
+        self.tabs
+            .get(&tab_id)
+            .and_then(|s| s.store.node(node_id))
+            .is_some_and(crate::store::FyreNode::is_disabled)
+    }
+
+    fn record_disabled_suppression(&mut self, node_id: FyreNodeId, kind: &str) {
+        self.diagnostics.record(
+            FyreDiagnostic::info(
+                diag_codes::EVT_SUPPRESSED,
+                format!("Suppressed {kind} event on disabled node"),
+            )
+            .with_node(node_id),
+        );
+    }
+
+    /// Converts pending async font/image fetches, font loads, focus ops, scroll ops, and
+    /// clipboard writes into non-blocking Iced [`Task`]s.
     pub fn drain_iced_tasks(&mut self) -> Task<FyreMessage> {
         let mut tasks: Vec<Task<FyreMessage>> = Vec::new();
+        for (ftab, payload) in self.pending_font_fetches.drain(..) {
+            if let Some(fetcher) = self.fonts.fetcher()
+                && let Some(url) = payload.source_url.clone()
+            {
+                let payload_for_msg = payload.clone();
+                tasks.push(Task::perform(
+                    async move {
+                        let (tx, rx) = iced::futures::channel::oneshot::channel();
+                        std::thread::spawn(move || {
+                            let res =
+                                fetcher.fetch_font_data(&url, MAX_FONT_BYTES).map(|r| r.data);
+                            let _ = tx.send(res);
+                        });
+                        rx.await.unwrap_or_else(|_| Err("Font fetch worker canceled".to_owned()))
+                    },
+                    move |result| FyreMessage::FontFetched {
+                        tab_id: ftab,
+                        payload: payload_for_msg.clone(),
+                        result,
+                    },
+                ));
+            }
+        }
+        for url in self.images.take_pending_fetches() {
+            if let Some(fetcher) = self.images.fetcher() {
+                let url_for_msg = url.clone();
+                tasks.push(Task::perform(
+                    async move {
+                        let (tx, rx) = iced::futures::channel::oneshot::channel();
+                        std::thread::spawn(move || {
+                            let phase = match fetcher.fetch_image_data(&url, MAX_IMAGE_BYTES) {
+                                Ok(res) => FyreImageLoader::decode_fetched_bytes(res.data),
+                                Err(err) => AsyncImagePhase::Failure(err),
+                            };
+                            let _ = tx.send(phase);
+                        });
+                        rx.await.unwrap_or_else(|_| {
+                            AsyncImagePhase::Failure("Image fetch worker canceled".to_owned())
+                        })
+                    },
+                    move |phase| FyreMessage::ImageLoaded(url_for_msg.clone(), phase),
+                ));
+            }
+        }
         for (family, bytes) in self.pending_font_loads.drain(..) {
-            tasks.push(iced::font::load(bytes).map(move |res| FyreMessage::FontLoaded(family.clone(), res)));
+            tasks.push(
+                iced::font::load(bytes)
+                    .map(move |res| FyreMessage::FontLoaded(family.clone(), res)),
+            );
         }
         for nid in self.pending_focus_ops.drain(..) {
             tasks.push(operation::focus(widget_id_for_node(nid)));
@@ -1031,8 +1399,9 @@ impl<H: FyreHost> FyreEngine<H> {
     }
 
     /// Renders the active tab into a pure composable Iced [`Element<'_, FyreMessage>`],
-    /// layering lifecycle templates (`overlay`/`replace`), modal sheets/covers, FIFO dialogs,
-    /// error banners, and (in Debug builds only!) DevTools inspection overlays.
+    /// placing `scrollable` strictly on the base document layer underneath lifecycle templates
+    /// (`overlay`/`replace`), modal sheets/covers, FIFO dialogs, error banners, and (in Debug
+    /// builds only!) DevTools inspection overlays.
     pub fn view(&self) -> Element<'_, FyreMessage> {
         let Some(tab_id) = self.active_tab else {
             return container(text("No active Fyre tab").size(14)).padding(20).into();
@@ -1042,13 +1411,15 @@ impl<H: FyreHost> FyreEngine<H> {
 
     /// Renders `tab_id` into a real composable Iced [`Element<'_, FyreMessage>`] (pure `&self`
     /// view function matching Iced's Elm `ViewFn` signature).
+    #[allow(clippy::too_many_lines)]
     pub fn view_tab(&self, tab_id: FyreTabId) -> Element<'_, FyreMessage> {
         let Some(session) = self.tabs.get(&tab_id) else {
             return container(text("Tab not found").size(14)).padding(16).into();
         };
 
+        let dark = session.render_state.dark_theme;
         let has_body = session.store.has_rendered_body();
-        let (base_element, render_diags) = if let Some(frozen) =
+        let (base_element, mut extra_diags) = if let Some(frozen) =
             session.navigation.active_frozen_snapshot()
         {
             render_tree(
@@ -1070,60 +1441,280 @@ impl<H: FyreHost> FyreEngine<H> {
             )
         };
 
-        // Check active lifecycle template (`overlay` vs `replace`, `SPEC.md` §9.4).
         let mut layers: Vec<Element<'_, FyreMessage>> = Vec::new();
-        let mut extra_diags = render_diags;
 
-        let active_lifecycle_view = session.active_lifecycle.as_ref().map(|(tpl, _tier)| {
-            let mut tpl_store = FyreNodeStore::new();
-            let fake_commit = fyre_bridge::RenderCommit {
-                tab_id,
-                sequence: 1,
-                timestamp_ns: 0,
-                style_table: Vec::new(),
-                ops: vec![fyre_bridge::RenderOp::ResetDocument { root: tpl.root.clone() }],
-                diagnostics: Vec::new(),
-            };
-            let _ = tpl_store.apply_commit(&fake_commit, None);
-            let tpl_state = FyreRenderState {
-                dark_theme: session.render_state.dark_theme,
-                reduced_motion: session.render_state.reduced_motion,
-                ..FyreRenderState::new()
-            };
-            let _ = tpl_store;
-            let _ = tpl_state;
-            (tpl.presentation, tpl.kind, tpl.root.text_content())
-        });
-
+        // Check active lifecycle template (`overlay` vs `replace`, `SPEC.md` §9.4).
+        let lifecycle_meta = session
+            .active_lifecycle
+            .as_ref()
+            .map(|(tpl, tier)| (tpl.presentation, tpl.kind, *tier));
         let lifecycle_replace = matches!(
-            active_lifecycle_view.as_ref().map(|(p, _, _)| *p),
+            lifecycle_meta.map(|(p, _, _)| p),
             Some(FyreLifecyclePresentation::Replace)
-        ) || (active_lifecycle_view.is_some() && !has_body);
+        ) || (lifecycle_meta.is_some() && !has_body);
 
+        // Layer 1: Base scrollable document OR distinct Sheet / FullScreenCover presentation.
+        // `scrollable(...)` lives STRICTLY inside the base/modal content layer so all overlay
+        // backdrops (`Length::Fill`) genuinely span the full viewport and never collapse or scroll away!
         if !lifecycle_replace {
-            layers.push(base_element);
+            if let Some(cover) = session.navigation.active_full_screen_cover() {
+                let title = cover.title.as_deref().unwrap_or(&cover.url).to_owned();
+                let cover_bg = if dark {
+                    Color::from_rgb8(15, 23, 42)
+                } else {
+                    Color::from_rgb8(248, 250, 252)
+                };
+                let bar_bg = if dark {
+                    Color::from_rgb8(30, 41, 59)
+                } else {
+                    Color::from_rgb8(226, 232, 240)
+                };
+                let fg = if dark { Color::WHITE } else { Color::from_rgb8(15, 23, 42) };
+                let border_c = if dark {
+                    Color::from_rgb8(51, 65, 85)
+                } else {
+                    Color::from_rgb8(203, 213, 225)
+                };
+                let header = container(
+                    row![
+                        container(text("Full-Screen Cover").size(11).color(Color::WHITE))
+                            .padding(Padding::from([3, 8]))
+                            .style(|_| container::Style {
+                                background: Some(Background::Color(Color::from_rgb8(194, 65, 12))),
+                                border: Border { radius: 999.0.into(), ..Default::default() },
+                                ..Default::default()
+                            }),
+                        text(title).size(14).color(fg),
+                        space::horizontal(),
+                        button(text("Dismiss").size(12))
+                            .padding(Padding::from([5, 12]))
+                            .style(button::secondary)
+                            .on_press(FyreMessage::DismissModal),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .padding(Padding::from([10, 16]))
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(bar_bg)),
+                    border: Border { color: border_c, width: 1.0, radius: 0.0.into() },
+                    ..Default::default()
+                });
+                let cover_body = scrollable(container(base_element).width(Length::Fill))
+                    .width(Length::Fill)
+                    .height(Length::Fill);
+                let cover_layer = opaque(
+                    container(
+                        column![header, cover_body]
+                            .width(Length::Fill)
+                            .height(Length::Fill),
+                    )
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(cover_bg)),
+                        ..Default::default()
+                    }),
+                );
+                layers.push(cover_layer);
+            } else if let Some(sheet) = session.navigation.active_sheet() {
+                // Render the frozen underlying screen behind a dimmed full-viewport scrim + Sheet card.
+                if let Some(bg_key) = sheet.background_entry_key.as_deref()
+                    && let Some(bg_snap) = session.navigation.frozen_snapshot(bg_key)
+                {
+                    let (bg_el, _) = render_tree(
+                        bg_snap,
+                        &self.registry,
+                        &session.render_state,
+                        &self.images,
+                        Arc::clone(&session.geometry),
+                        RenderOptions { is_frozen_snapshot: true, ..Default::default() },
+                    );
+                    layers.push(
+                        scrollable(container(bg_el).width(Length::Fill))
+                            .width(Length::Fill)
+                            .height(Length::Fill)
+                            .into(),
+                    );
+                }
+                let title = sheet.title.as_deref().unwrap_or(&sheet.url).to_owned();
+                let card_bg = if dark {
+                    Color::from_rgb8(24, 33, 51)
+                } else {
+                    Color::WHITE
+                };
+                let fg = if dark { Color::WHITE } else { Color::from_rgb8(15, 23, 42) };
+                let border_c = if dark {
+                    Color::from_rgb8(56, 189, 248)
+                } else {
+                    Color::from_rgb8(3, 105, 161)
+                };
+                let sheet_header = row![
+                    container(text("Sheet").size(11).color(Color::WHITE))
+                        .padding(Padding::from([3, 8]))
+                        .style(|_| container::Style {
+                            background: Some(Background::Color(Color::from_rgb8(3, 105, 161))),
+                            border: Border { radius: 999.0.into(), ..Default::default() },
+                            ..Default::default()
+                        }),
+                    text(title).size(14).color(fg),
+                    space::horizontal(),
+                    button(text("Dismiss").size(12))
+                        .padding(Padding::from([4, 10]))
+                        .style(button::secondary)
+                        .on_press(FyreMessage::DismissModal),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center);
+                let sheet_card = container(
+                    column![
+                        sheet_header,
+                        rule::horizontal(1),
+                        scrollable(container(base_element).width(Length::Fill))
+                            .width(Length::Fill)
+                            .height(Length::Shrink),
+                    ]
+                    .spacing(10)
+                    .width(Length::Fill),
+                )
+                .max_width(640.0)
+                .max_height(560.0)
+                .padding(18)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(card_bg)),
+                    border: Border { color: border_c, width: 1.5, radius: 16.0.into() },
+                    shadow: Shadow {
+                        color: Color::from_rgba(0.0, 0.0, 0.0, 0.45),
+                        offset: Vector::new(0.0, 12.0),
+                        blur_radius: 28.0,
+                    },
+                    ..Default::default()
+                });
+                let sheet_scrim = opaque(
+                    container(sheet_card)
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .center_x(Length::Fill)
+                        .center_y(Length::Fill)
+                        .padding(24)
+                        .style(|_| container::Style {
+                            background: Some(Background::Color(Color::from_rgba8(2, 6, 23, 0.62))),
+                            ..Default::default()
+                        }),
+                );
+                layers.push(sheet_scrim);
+            } else {
+                let base_scrollable: Element<'_, FyreMessage> =
+                    scrollable(container(base_element).width(Length::Fill))
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .into();
+                layers.push(base_scrollable);
+            }
         }
 
-        if let Some((presentation, kind, _)) = active_lifecycle_view {
-            let overlay_card = build_lifecycle_overlay(
-                kind,
-                presentation,
-                has_body,
-                &session.lifecycle_context,
+        // Layer 2: Real parsed `<head>` / tiered VML Lifecycle Template (`overlay` vs `replace`).
+        if let (Some((presentation, kind, tier)), Some(tpl_store)) =
+            (lifecycle_meta, session.lifecycle_store.as_ref())
+        {
+            let (tpl_element, tpl_diags) = render_tree(
+                tpl_store,
+                &self.registry,
+                &session.lifecycle_render_state,
+                &self.images,
+                Arc::clone(&session.geometry),
+                RenderOptions {
+                    is_lifecycle_template: true,
+                    lifecycle_context: Some(&session.lifecycle_context),
+                    ..Default::default()
+                },
             );
-            layers.push(overlay_card);
+            extra_diags.extend(tpl_diags);
+
+            let tier_label = match tier {
+                FyreLifecycleTemplateTier::LiveHead => "Tier 1 · Live <head> VML",
+                FyreLifecycleTemplateTier::PersistedHead => "Tier 2 · Persisted SHA-256 Cache",
+                FyreLifecycleTemplateTier::AppBundled => "Tier 3 · App-Bundled VML",
+                FyreLifecycleTemplateTier::BuiltIn => "Tier 4 · Built-In VML",
+            };
+            let bg = if presentation == FyreLifecyclePresentation::Replace || !has_body {
+                if dark {
+                    Color::from_rgb8(15, 23, 42)
+                } else {
+                    Color::from_rgb8(241, 245, 249)
+                }
+            } else {
+                Color::from_rgba8(15, 23, 42, 0.82)
+            };
+            let card_bg = if dark {
+                Color::from_rgb8(30, 41, 59)
+            } else {
+                Color::WHITE
+            };
+            let tier_badge = container(
+                text(format!("{tier_label} · {} / {}", kind.as_str(), presentation.as_str()))
+                    .size(11)
+                    .color(Color::WHITE),
+            )
+            .padding(Padding::from([3, 10]))
+            .style(|_| container::Style {
+                background: Some(Background::Color(Color::from_rgb8(194, 65, 12))),
+                border: Border { radius: 999.0.into(), ..Default::default() },
+                ..Default::default()
+            });
+
+            let lifecycle_card = container(
+                column![tier_badge, tpl_element]
+                    .spacing(10)
+                    .width(Length::Fill),
+            )
+            .max_width(560.0)
+            .padding(20)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(card_bg)),
+                border: Border {
+                    color: Color::from_rgb8(249, 115, 22),
+                    width: 1.5,
+                    radius: 14.0.into(),
+                },
+                shadow: Shadow {
+                    color: Color::from_rgba(0.0, 0.0, 0.0, 0.4),
+                    offset: Vector::new(0.0, 10.0),
+                    blur_radius: 24.0,
+                },
+                ..Default::default()
+            });
+
+            let lifecycle_layer = opaque(
+                container(lifecycle_card)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .center_x(Length::Fill)
+                    .center_y(Length::Fill)
+                    .padding(24)
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(bg)),
+                        ..Default::default()
+                    }),
+            );
+            layers.push(lifecycle_layer);
         }
 
-        // Non-blocking error banner if navigation failed while a healthy `<body>` is visible.
+        // Layer 3: Non-blocking error banner if navigation failed while a healthy `<body>` is visible.
         if let Some(banner) = session.navigation.error_banner() {
             let status_txt = banner
                 .status_code
                 .map_or_else(String::new, |c| format!(" (HTTP {c})"));
             let bar = container(
                 row![
-                    text(format!("Navigation failed for {}{status_txt}: {}", banner.url, banner.message))
-                        .size(13)
-                        .color(Color::WHITE),
+                    text(format!(
+                        "Navigation failed for {}{status_txt}: {}",
+                        banner.url, banner.message
+                    ))
+                    .size(13)
+                    .color(Color::WHITE),
+                    space::horizontal(),
                     button(text("Retry").size(12))
                         .padding(Padding::from([4, 10]))
                         .on_press(FyreMessage::LifecycleAction("retry".to_owned())),
@@ -1142,28 +1733,27 @@ impl<H: FyreHost> FyreEngine<H> {
                 border: Border { radius: 8.0.into(), ..Default::default() },
                 ..Default::default()
             });
-            layers.push(bar.into());
+            layers.push(
+                container(bar)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_bottom(Length::Fill)
+                    .padding(12)
+                    .into(),
+            );
         }
 
-        // Distinct modal sheet vs full-screen cover (`SPEC.md` §9.2).
-        if let Some(cover) = session.navigation.active_full_screen_cover() {
-            layers.push(build_modal_chrome(
-                ModalStyle::FullScreenCover,
-                cover.title.as_deref().unwrap_or(&cover.url),
-            ));
-        } else if let Some(sheet) = session.navigation.active_sheet() {
-            layers.push(build_modal_chrome(
-                ModalStyle::Sheet,
-                sheet.title.as_deref().unwrap_or(&sheet.url),
-            ));
-        }
-
-        // FIFO Pending Dialog (`alert` / `confirm` / `prompt`).
+        // Layer 4: FIFO Pending Dialog (`alert` / `confirm` / `prompt`) outside scrollable.
         if let Some(dlg) = session.navigation.front_dialog() {
-            layers.push(build_dialog_modal(dlg, &session.dialog_prompt_draft));
+            layers.push(build_dialog_modal(dlg, &session.dialog_prompt_draft, dark));
         }
 
-        // Debug-only inspection overlays (`#[cfg(debug_assertions)]` — absent in Release!).
+        // Persist captured render diagnostics on the session (NEVER discarded!).
+        if let Ok(mut guard) = session.last_render_diagnostics.lock() {
+            *guard = extra_diags.clone();
+        }
+
+        // Layer 5: Debug-only inspection overlays (`#[cfg(debug_assertions)]` — absent in Release!).
         #[cfg(debug_assertions)]
         {
             if let Some(ref srv) = self.devtools_server
@@ -1176,26 +1766,30 @@ impl<H: FyreHost> FyreEngine<H> {
                     .map_or("Node", |n| n.tag_name.as_str());
                 layers.push(crate::devtools::FyreNodeHighlightOverlay::view(hl_id, tag, rect));
             }
-            if !self.diagnostics.entries().is_empty() && self.debug_overlay_expanded {
+            let mut combined: Vec<FyreDiagnostic> = self.diagnostics.entries().to_vec();
+            for d in extra_diags {
+                if !combined.iter().any(|existing| {
+                    existing.code == d.code
+                        && existing.node_id == d.node_id
+                        && existing.message == d.message
+                }) {
+                    combined.push(d);
+                }
+            }
+            if !combined.is_empty() || self.debug_overlay_expanded {
                 layers.push(crate::devtools::FyreDiagnosticsOverlay::view(
-                    self.diagnostics.entries(),
-                    true,
+                    &combined,
+                    self.debug_overlay_expanded,
                     FyreMessage::ToggleDebugDiagnosticsOverlay,
                 ));
             }
         }
 
-        // Record render diagnostics without invalidating the returned element lifetime.
-        let _ = &mut extra_diags;
-        let out_el: Element<'_, FyreMessage> = if layers.len() == 1 {
+        if layers.len() == 1 {
             layers.into_iter().next().expect("len == 1")
         } else {
             stack(layers).width(Length::Fill).height(Length::Fill).into()
-        };
-
-        // Note: to avoid borrow-checker conflict with `self.diagnostics`, callers who want
-        // deterministic render-time diagnostic recording can also call `collect_render_diagnostics`.
-        out_el
+        }
     }
 
     /// Performs a pure render pass for `tab_id` and records all render-time `FYRE-*`
@@ -1204,7 +1798,7 @@ impl<H: FyreHost> FyreEngine<H> {
         let Some(session) = self.tabs.get(&tab_id) else {
             return 0;
         };
-        let (_, diags) = if let Some(frozen) = session.navigation.active_frozen_snapshot() {
+        let (_, mut diags) = if let Some(frozen) = session.navigation.active_frozen_snapshot() {
             render_tree(
                 frozen,
                 &self.registry,
@@ -1223,7 +1817,30 @@ impl<H: FyreHost> FyreEngine<H> {
                 RenderOptions::default(),
             )
         };
-        self.diagnostics.record_all(diags)
+        if let Some(ref tpl_store) = session.lifecycle_store {
+            let (_, tpl_diags) = render_tree(
+                tpl_store,
+                &self.registry,
+                &session.lifecycle_render_state,
+                &self.images,
+                Arc::clone(&session.geometry),
+                RenderOptions {
+                    is_lifecycle_template: true,
+                    lifecycle_context: Some(&session.lifecycle_context),
+                    ..Default::default()
+                },
+            );
+            diags.extend(tpl_diags);
+        }
+        if let Ok(mut guard) = session.last_render_diagnostics.lock() {
+            *guard = diags.clone();
+        }
+        let added = self.diagnostics.record_all(diags);
+        #[cfg(debug_assertions)]
+        if self.devtools_server.is_some() {
+            self.sync_devtools_snapshot();
+        }
+        added
     }
 
     /// Manually activates a lifecycle template kind (`launch`, `connecting`, `disconnected`,
@@ -1247,8 +1864,8 @@ impl<H: FyreHost> FyreEngine<H> {
                 (t, tier)
             });
         if let Some(session) = self.tabs.get_mut(&tab_id) {
-            session.active_lifecycle = resolved;
             session.lifecycle_context = context;
+            session.set_active_lifecycle(resolved);
             session.connection_state = match kind {
                 FyreLifecycleTemplateKind::Launch => FyreConnectionState::Launch,
                 FyreLifecycleTemplateKind::Connecting => FyreConnectionState::Connecting,
@@ -1273,141 +1890,44 @@ impl<H: FyreHost> FyreEngine<H> {
     /// Clears any active lifecycle overlay and restores live `Connected` rendering.
     pub fn clear_lifecycle_preview(&mut self, tab_id: FyreTabId) {
         if let Some(session) = self.tabs.get_mut(&tab_id) {
-            session.active_lifecycle = None;
+            session.set_active_lifecycle(None);
             session.connection_state = FyreConnectionState::Connected;
         }
     }
 }
 
-fn build_lifecycle_overlay<'a>(
-    kind: FyreLifecycleTemplateKind,
-    presentation: FyreLifecyclePresentation,
-    has_body: bool,
-    ctx: &FyreLifecycleContext,
-) -> Element<'a, FyreMessage> {
-    let title = match kind {
-        FyreLifecycleTemplateKind::Launch => "Launching Fyre Iced...",
-        FyreLifecycleTemplateKind::Connecting => "Connecting...",
-        FyreLifecycleTemplateKind::Disconnected => "Offline — Disconnected",
-        FyreLifecycleTemplateKind::Error => "Route Error",
-        FyreLifecycleTemplateKind::NotFound => "404 Not Found",
-    };
-    let detail = ctx
-        .error_message
-        .clone()
-        .unwrap_or_else(|| format!("Lifecycle template ({} / {})", kind.as_str(), presentation.as_str()));
-    let meta = match (ctx.status_code, &ctx.failed_url) {
-        (Some(c), Some(u)) => format!("HTTP {c} · {u}"),
-        (Some(c), None) => format!("HTTP {c}"),
-        (None, Some(u)) => u.clone(),
-        (None, None) => String::new(),
-    };
-    let bg = if presentation == FyreLifecyclePresentation::Replace || !has_body {
-        Color::from_rgb8(15, 23, 42)
-    } else {
-        Color::from_rgba8(15, 23, 42, 0.86)
-    };
-    let mut card = column![
-        text(title).size(20).color(Color::WHITE),
-        text(detail).size(14).color(Color::from_rgb8(203, 213, 225)),
-    ]
-    .spacing(10)
-    .align_x(Alignment::Center);
-    if !meta.is_empty() {
-        card = card.push(text(meta).size(12).color(Color::from_rgb8(148, 163, 184)));
-    }
-    card = card.push(
-        row![
-            button(text("Retry").size(13))
-                .padding(Padding::from([6, 14]))
-                .on_press(FyreMessage::LifecycleAction("retry".to_owned())),
-            button(text("Reload").size(13))
-                .padding(Padding::from([6, 14]))
-                .style(button::secondary)
-                .on_press(FyreMessage::LifecycleAction("reload".to_owned())),
-            button(text("Back").size(13))
-                .padding(Padding::from([6, 14]))
-                .style(button::secondary)
-                .on_press(FyreMessage::LifecycleAction("back".to_owned())),
-        ]
-        .spacing(10),
-    );
-    container(
-        container(card)
-            .padding(24)
-            .style(|_| container::Style {
-                background: Some(Background::Color(Color::from_rgb8(30, 41, 59))),
-                border: Border {
-                    color: Color::from_rgb8(249, 115, 22),
-                    width: 1.5,
-                    radius: 14.0.into(),
-                },
-                ..Default::default()
-            }),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .center_x(Length::Fill)
-    .center_y(Length::Fill)
-    .style(move |_| container::Style {
-        background: Some(Background::Color(bg)),
-        ..Default::default()
-    })
-    .into()
-}
-
-fn build_modal_chrome<'a>(style: ModalStyle, title: &str) -> Element<'a, FyreMessage> {
-    let badge = match style {
-        ModalStyle::Sheet => "Sheet Presentation",
-        ModalStyle::FullScreenCover => "Full-Screen Cover",
-    };
-    let bar = container(
-        row![
-            text(format!("{badge}: {title}")).size(13).color(Color::WHITE),
-            button(text("Dismiss").size(12))
-                .padding(Padding::from([4, 10]))
-                .style(button::secondary)
-                .on_press(FyreMessage::DismissModal),
-        ]
-        .spacing(12)
-        .align_y(Alignment::Center),
-    )
-    .padding(10)
-    .style(|_| container::Style {
-        background: Some(Background::Color(Color::from_rgba8(30, 41, 59, 0.94))),
-        border: Border {
-            color: Color::from_rgb8(56, 189, 248),
-            width: 1.0,
-            radius: 8.0.into(),
-        },
-        ..Default::default()
-    });
-    container(bar).padding(12).into()
-}
-
 fn build_dialog_modal<'a>(
     req: &fyre_bridge::FyreDialogRequest,
     draft: &'a str,
+    dark: bool,
 ) -> Element<'a, FyreMessage> {
     let req_id = req.id;
+    let title_col = if dark { Color::WHITE } else { Color::from_rgb8(15, 23, 42) };
+    let body_col = if dark { Color::from_rgb8(226, 232, 240) } else { Color::from_rgb8(51, 65, 85) };
+    let card_bg = if dark { Color::from_rgb8(30, 41, 59) } else { Color::WHITE };
+
     let body: Element<'a, FyreMessage> = match &req.kind {
         FyreDialogKind::Alert(msg) => column![
-            text("Alert").size(16).color(Color::WHITE),
-            text(msg.clone()).size(14).color(Color::from_rgb8(226, 232, 240)),
-            button(text("OK").size(13))
-                .on_press(FyreMessage::RespondDialog(req_id, FyreDialogResponse::Accepted(None))),
+            text("Alert").size(16).color(title_col),
+            text(msg.clone()).size(14).color(body_col),
+            button(text("OK").size(13)).on_press(FyreMessage::RespondDialog(
+                req_id,
+                FyreDialogResponse::Accepted(None)
+            )),
         ]
         .spacing(12)
         .into(),
         FyreDialogKind::Confirm(msg) => column![
-            text("Confirm").size(16).color(Color::WHITE),
-            text(msg.clone()).size(14).color(Color::from_rgb8(226, 232, 240)),
+            text("Confirm").size(16).color(title_col),
+            text(msg.clone()).size(14).color(body_col),
             row![
                 button(text("Cancel").size(13))
                     .style(button::secondary)
                     .on_press(FyreMessage::RespondDialog(req_id, FyreDialogResponse::Dismissed)),
-                button(text("Confirm").size(13))
-                    .on_press(FyreMessage::RespondDialog(req_id, FyreDialogResponse::Accepted(None))),
+                button(text("Confirm").size(13)).on_press(FyreMessage::RespondDialog(
+                    req_id,
+                    FyreDialogResponse::Accepted(None)
+                )),
             ]
             .spacing(10),
         ]
@@ -1416,8 +1936,8 @@ fn build_dialog_modal<'a>(
         FyreDialogKind::Prompt { message, .. } => {
             let accepted_val = draft.to_owned();
             column![
-                text("Prompt").size(16).color(Color::WHITE),
-                text(message.clone()).size(14).color(Color::from_rgb8(226, 232, 240)),
+                text("Prompt").size(16).color(title_col),
+                text(message.clone()).size(14).color(body_col),
                 text_input("Enter value...", draft)
                     .on_input(FyreMessage::DialogPromptDraftChanged)
                     .padding(8),
@@ -1436,29 +1956,174 @@ fn build_dialog_modal<'a>(
             .into()
         }
     };
-    container(
-        container(body)
-            .width(Length::Fixed(380.0))
-            .padding(20)
-            .style(|_| container::Style {
-                background: Some(Background::Color(Color::from_rgb8(30, 41, 59))),
-                border: Border {
-                    color: Color::from_rgb8(249, 115, 22),
-                    width: 1.5,
-                    radius: 12.0.into(),
-                },
-                ..Default::default()
-            }),
+    opaque(
+        container(
+            container(body)
+                .width(Length::Fixed(400.0))
+                .padding(20)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(card_bg)),
+                    border: Border {
+                        color: Color::from_rgb8(249, 115, 22),
+                        width: 1.5,
+                        radius: 12.0.into(),
+                    },
+                    shadow: Shadow {
+                        color: Color::from_rgba(0.0, 0.0, 0.0, 0.45),
+                        offset: Vector::new(0.0, 10.0),
+                        blur_radius: 24.0,
+                    },
+                    ..Default::default()
+                }),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .center_x(Length::Fill)
+        .center_y(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(Background::Color(Color::from_rgba8(2, 6, 23, 0.72))),
+            ..Default::default()
+        }),
     )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .center_x(Length::Fill)
-    .center_y(Length::Fill)
-    .style(|_| container::Style {
-        background: Some(Background::Color(Color::from_rgba8(2, 6, 23, 0.72))),
-        ..Default::default()
-    })
-    .into()
+}
+
+#[cfg(debug_assertions)]
+fn serialize_store_tree_json(store: &FyreNodeStore) -> String {
+    let Some(root_id) = store.root_id() else {
+        return "null".to_owned();
+    };
+    let mut out = String::new();
+    out.push_str("{\"rootId\":");
+    out.push_str(&root_id.0.to_string());
+    out.push_str(",\"nodeCount\":");
+    out.push_str(&store.len().to_string());
+    out.push_str(",\"nodes\":[");
+    for (idx, id) in store.pre_order_ids().into_iter().enumerate() {
+        let Some(node) = store.node(id) else {
+            continue;
+        };
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"id\":");
+        out.push_str(&node.id.0.to_string());
+        out.push_str(",\"kind\":");
+        let kind_str = match node.kind {
+            FyreNodeKind::Element => "element",
+            FyreNodeKind::Text => "text",
+            FyreNodeKind::Fragment => "fragment",
+        };
+        fyre_bridge::write_json_string(&mut out, kind_str);
+        out.push_str(",\"tag\":");
+        fyre_bridge::write_json_string(&mut out, &node.tag_name);
+        if !node.text_value.is_empty() {
+            out.push_str(",\"text\":");
+            fyre_bridge::write_json_string(&mut out, &node.text_value);
+        }
+        if !node.attributes.is_empty() {
+            out.push_str(",\"attributes\":{");
+            for (ai, (k, v)) in node.attributes.iter().enumerate() {
+                if ai > 0 {
+                    out.push(',');
+                }
+                fyre_bridge::write_json_string(&mut out, k);
+                out.push(':');
+                fyre_bridge::write_json_string(&mut out, v);
+            }
+            out.push('}');
+        }
+        out.push_str(",\"childIds\":[");
+        for (ci, cid) in node.child_ids.iter().enumerate() {
+            if ci > 0 {
+                out.push(',');
+            }
+            out.push_str(&cid.0.to_string());
+        }
+        out.push_str("]}");
+    }
+    out.push_str("]}");
+    out
+}
+
+#[cfg(debug_assertions)]
+fn serialize_geometry_json(
+    geometry: Option<&GeometrySnapshot>,
+    node_ids: &[FyreNodeId],
+    requested_node: Option<FyreNodeId>,
+) -> String {
+    let Some(geom) = geometry else {
+        return "{\"trackedCount\":0,\"nodes\":[]}".to_owned();
+    };
+    let vp = geom.viewport();
+    let mut out = format!(
+        "{{\"viewport\":{{\"width\":{},\"height\":{},\"scaleFactor\":{},\"refreshRateHz\":{}}},\"trackedCount\":{},\"nodes\":[",
+        vp.width,
+        vp.height,
+        vp.scale_factor,
+        vp.refresh_rate_hz,
+        geom.tracked_count()
+    );
+    let targets: Vec<FyreNodeId> = match requested_node {
+        Some(id) => vec![id],
+        None => node_ids.to_vec(),
+    };
+    let mut written = 0usize;
+    for nid in targets {
+        if let Some(rect) = geom.layout_box(nid) {
+            if written > 0 {
+                out.push(',');
+            }
+            written += 1;
+            out.push_str(&format!(
+                "{{\"nodeId\":{},\"x\":{},\"y\":{},\"width\":{},\"height\":{},\"isRendered\":{}",
+                nid.0,
+                rect.x,
+                rect.y,
+                rect.width,
+                rect.height,
+                geom.is_rendered(nid)
+            ));
+            if let Some(txt) = geom.rendered_text(nid) {
+                out.push_str(",\"renderedText\":");
+                fyre_bridge::write_json_string(&mut out, &txt);
+            }
+            out.push('}');
+        }
+    }
+    out.push_str("]}");
+    out
+}
+
+#[cfg(debug_assertions)]
+fn serialize_diagnostics_json(diags: &[FyreDiagnostic]) -> String {
+    let mut out = String::from("[");
+    for (idx, d) in diags.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        let sev = match d.severity {
+            fyre_bridge::FyreDiagnosticSeverity::Info => "info",
+            fyre_bridge::FyreDiagnosticSeverity::Warning => "warning",
+            fyre_bridge::FyreDiagnosticSeverity::Error => "error",
+        };
+        out.push_str("{\"code\":");
+        fyre_bridge::write_json_string(&mut out, &d.code);
+        out.push_str(",\"severity\":");
+        fyre_bridge::write_json_string(&mut out, sev);
+        out.push_str(",\"message\":");
+        fyre_bridge::write_json_string(&mut out, &d.message);
+        if let Some(nid) = d.node_id {
+            out.push_str(",\"nodeId\":");
+            out.push_str(&nid.0.to_string());
+        }
+        if let Some(ref hint) = d.hint {
+            out.push_str(",\"hint\":");
+            fyre_bridge::write_json_string(&mut out, hint);
+        }
+        out.push('}');
+    }
+    out.push(']');
+    out
 }
 
 fn quote_json_str(s: &str) -> String {

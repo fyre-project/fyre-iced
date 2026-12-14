@@ -161,9 +161,28 @@ impl WireSubtreeNode {
                         FyreControlState::None => None,
                         other => Some(other.clone()),
                     };
-                    if kind == FyreNodeKind::Element && control_state.is_none() {
-                        control_state =
-                            crate::vml_parser::infer_control_state(&node.tag_name, &attributes);
+                    if kind == FyreNodeKind::Element {
+                        if node.tag_name == "Radio" {
+                            // Never treat crane-mock's `value`-fallback Selection or absent-`checked`
+                            // Checked(false) as wrong initial state when `selected`/`selection` is set.
+                            let inferred =
+                                crate::vml_parser::infer_control_state("Radio", &attributes);
+                            match &control_state {
+                                None | Some(FyreControlState::Selection(_)) => {
+                                    control_state = inferred;
+                                }
+                                Some(FyreControlState::Checked(false))
+                                    if !attributes.contains_key("checked")
+                                        && matches!(inferred, Some(FyreControlState::Checked(true))) =>
+                                {
+                                    control_state = inferred;
+                                }
+                                _ => {}
+                            }
+                        } else if control_state.is_none() {
+                            control_state =
+                                crate::vml_parser::infer_control_state(&node.tag_name, &attributes);
+                        }
                     }
                     let mut interaction_states =
                         FyreInteractionStates::from_bits(node.interaction_states);
@@ -174,7 +193,7 @@ impl WireSubtreeNode {
                                 control_state.as_ref(),
                             ),
                         );
-                        if matches!(node.control_state, FyreControlState::Checked(false))
+                        if matches!(control_state, Some(FyreControlState::Checked(false)))
                             && (node.interaction_states & FyreInteractionStates::CHECKED.bits())
                                 == 0
                         {

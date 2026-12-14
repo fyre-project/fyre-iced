@@ -1,7 +1,9 @@
 //! Elm-architecture Iced message enum ([`FyreMessage`]) and lifecycle rendering context.
 
-use fyre_bridge::{FyreDialogResponse, FyreNodeId, FyreScrollMetrics};
+use fyre_bridge::{FyreDialogResponse, FyreFontFacePayload, FyreNodeId, FyreScrollMetrics, FyreTabId};
 use iced::widget::{pane_grid, text_editor};
+
+use crate::media::AsyncImagePhase;
 
 /// Context injected when rendering VML 2.0 §5 `<head>` lifecycle templates
 /// (`<Text context="errorMessage|statusCode|failedURL">`).
@@ -68,10 +70,22 @@ pub enum FyreMessage {
         value: Option<String>,
         event_name: String,
     },
-    /// Animated frame tick (for `<PhaseAnimator>` / `<KeyframeAnimator>`).
+    /// Animated frame tick (for `<PhaseAnimator>` / `<KeyframeAnimator>` / indeterminate progress / chart).
     AnimationTick,
+    /// Manual phase step button trigger (advances immediately by one full phase).
+    AnimationStep,
+    /// Live window resize notification -> updates viewport, client profile, and `@media` queries.
+    WindowResized { width: f32, height: f32 },
+    /// Result of non-blocking `FyreFontResourceFetcher` download -> validates & loads into Iced.
+    FontFetched {
+        tab_id: FyreTabId,
+        payload: FyreFontFacePayload,
+        result: Result<Vec<u8>, String>,
+    },
     /// Result of `iced::font::load(...)`.
     FontLoaded(String, Result<(), iced::font::Error>),
+    /// Result of non-blocking `FyreImageResourceFetcher` download.
+    ImageLoaded(String, AsyncImagePhase),
     /// Toggle debug-only diagnostics overlay drawer (compiled only in debug).
     #[cfg(debug_assertions)]
     ToggleDebugDiagnosticsOverlay,

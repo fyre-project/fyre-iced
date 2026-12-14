@@ -5,11 +5,14 @@
 //! ZERO DevTools listener or overlay symbols (audited via `nm` in `scripts/benchmark.sh`).
 
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
+
+const MAX_DEVTOOLS_HEADER_BYTES: usize = 64 * 1024;
+const MAX_DEVTOOLS_BODY_BYTES: usize = 1024 * 1024;
 
 use fyre_bridge::{
     FyreDiagnostic, FyreDiagnosticSeverity, FyreNodeId, FyreRect, JsonValue, write_json_string,
@@ -22,6 +25,7 @@ pub type McpToolDispatcher = Arc<dyn Fn(&str, &str) -> Result<String, String> + 
 
 /// Debug-only loopback HTTP/JSON-RPC DevTools & MCP server (`127.0.0.1`).
 pub struct DevToolsServer {
+    host: String,
     port: u16,
     running: Arc<AtomicBool>,
     highlighted_node: Arc<Mutex<Option<FyreNodeId>>>,
@@ -61,23 +65,21 @@ impl DevToolsServer {
         let highlighted_node = Arc::new(Mutex::new(None));
         let highlight_clone = Arc::clone(&highlighted_node);
 
+        let host_owned = host.to_owned();
         let handle = thread::Builder::new()
             .name("fyre-iced-devtools".to_owned())
             .spawn(move || {
                 while running_clone.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
-                            let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
-                            let mut buf = [0u8; 8192];
-                            if let Ok(n) = stream.read(&mut buf)
-                                && n > 0
-                            {
-                                let req = String::from_utf8_lossy(&buf[..n]);
-                                let body = req
-                                    .split_once("\r\n\r\n")
-                                    .map_or("", |(_, b)| b.trim());
+                            if !running_clone.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                            if let Some(body) = read_http_body(&mut stream) {
                                 let resp_json = handle_mcp_request(
-                                    body,
+                                    body.trim(),
                                     &dispatcher,
                                     &highlight_clone,
                                 );
@@ -90,7 +92,7 @@ impl DevToolsServer {
                             }
                         }
                         Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(20));
+                            thread::sleep(Duration::from_millis(5));
                         }
                         Err(_) => break,
                     }
@@ -103,7 +105,13 @@ impl DevToolsServer {
                 ))
             })?;
 
-        Ok(Self { port: bound_port, running, highlighted_node, thread: Some(handle) })
+        Ok(Self {
+            host: host_owned,
+            port: bound_port,
+            running,
+            highlighted_node,
+            thread: Some(handle),
+        })
     }
 
     #[must_use]
@@ -129,10 +137,58 @@ impl DevToolsServer {
 
     pub fn stop(&mut self) {
         self.running.store(false, Ordering::Release);
+        // Best-effort loopback connect wakes accept immediately without waiting on sleep.
+        let _ = TcpStream::connect((self.host.as_str(), self.port));
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
     }
+}
+
+/// Reads an HTTP request up through the full `Content-Length` body (bounded to 1 MiB).
+fn read_http_body(stream: &mut TcpStream) -> Option<String> {
+    let mut raw = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if raw.len() >= MAX_DEVTOOLS_HEADER_BYTES {
+            return None;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => return None,
+            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+            Err(_) => return None,
+        }
+    };
+
+    let headers_str = String::from_utf8_lossy(&raw[..header_end]);
+    let content_length = headers_str
+        .lines()
+        .find_map(|line| {
+            let (name, val) = line.split_once(':')?;
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                val.trim().parse::<usize>().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0)
+        .min(MAX_DEVTOOLS_BODY_BYTES);
+
+    let target_len = header_end.saturating_add(content_length);
+    while raw.len() < target_len {
+        let to_read = (target_len - raw.len()).min(chunk.len());
+        match stream.read(&mut chunk[..to_read]) {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+            Err(_) => break,
+        }
+    }
+
+    let end = raw.len().min(target_len);
+    Some(String::from_utf8_lossy(&raw[header_end..end]).into_owned())
 }
 
 impl Drop for DevToolsServer {
@@ -186,7 +242,7 @@ pub struct FyreDiagnosticsOverlay;
 
 impl FyreDiagnosticsOverlay {
     pub fn view<'a, Message: Clone + 'a>(
-        diagnostics: &'a [FyreDiagnostic],
+        diagnostics: &[FyreDiagnostic],
         expanded: bool,
         on_toggle: Message,
     ) -> Element<'a, Message> {
@@ -203,8 +259,8 @@ impl FyreDiagnosticsOverlay {
             .padding(Padding::from([4, 10]))
             .on_press(on_toggle);
 
-        if !expanded {
-            return container(pill)
+        let panel: Element<'a, Message> = if !expanded {
+            container(pill)
                 .padding(6)
                 .style(|_| container::Style {
                     background: Some(Background::Color(Color::from_rgba8(15, 23, 42, 0.92))),
@@ -215,37 +271,47 @@ impl FyreDiagnosticsOverlay {
                     },
                     ..Default::default()
                 })
-                .into();
-        }
+                .into()
+        } else {
+            let mut rows = column![pill].spacing(6);
+            for d in diagnostics.iter().rev().take(32) {
+                let tint = match d.severity {
+                    FyreDiagnosticSeverity::Error => Color::from_rgb8(248, 113, 113),
+                    FyreDiagnosticSeverity::Warning => Color::from_rgb8(251, 191, 36),
+                    FyreDiagnosticSeverity::Info => Color::from_rgb8(56, 189, 248),
+                };
+                rows = rows.push(
+                    row![
+                        text(format!("[{}]", d.code)).size(11).color(tint),
+                        text(d.message.clone())
+                            .size(11)
+                            .color(Color::from_rgb8(226, 232, 240)),
+                    ]
+                    .spacing(6),
+                );
+            }
 
-        let mut rows = column![pill].spacing(6);
-        for d in diagnostics.iter().rev().take(32) {
-            let tint = match d.severity {
-                FyreDiagnosticSeverity::Error => Color::from_rgb8(248, 113, 113),
-                FyreDiagnosticSeverity::Warning => Color::from_rgb8(251, 191, 36),
-                FyreDiagnosticSeverity::Info => Color::from_rgb8(56, 189, 248),
-            };
-            rows = rows.push(
-                row![
-                    text(format!("[{}]", d.code)).size(11).color(tint),
-                    text(&d.message).size(11).color(Color::from_rgb8(226, 232, 240)),
-                ]
-                .spacing(6),
-            );
-        }
+            container(scrollable(rows).height(Length::Fixed(200.0)))
+                .width(Length::Fixed(460.0))
+                .padding(10)
+                .style(|_| container::Style {
+                    background: Some(Background::Color(Color::from_rgba8(15, 23, 42, 0.96))),
+                    border: Border {
+                        color: Color::from_rgb8(249, 115, 22),
+                        width: 1.5,
+                        radius: 10.0.into(),
+                    },
+                    ..Default::default()
+                })
+                .into()
+        };
 
-        container(scrollable(rows).height(Length::Fixed(180.0)))
-            .width(Length::Fixed(420.0))
-            .padding(10)
-            .style(|_| container::Style {
-                background: Some(Background::Color(Color::from_rgba8(15, 23, 42, 0.96))),
-                border: Border {
-                    color: Color::from_rgb8(249, 115, 22),
-                    width: 1.5,
-                    radius: 10.0.into(),
-                },
-                ..Default::default()
-            })
+        container(panel)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_right(Length::Fill)
+            .align_bottom(Length::Fill)
+            .padding(12)
             .into()
     }
 }

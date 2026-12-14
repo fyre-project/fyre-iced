@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use fyre_bridge::{FyreDiagnostic, FyreNodeId, diag_codes};
-use iced::{Color, Length, Padding, Shadow, Vector, alignment};
+use iced::{Color, Length, Padding, Shadow, Vector, alignment, font};
 
 /// Hard security & DoS caps (`SPEC.md` §6.2).
 pub const MAX_STYLE_BYTES: usize = 32_768;
@@ -97,6 +97,7 @@ pub struct IcedComputedStyle {
     pub shadow: Option<Shadow>,
     pub font_size: Option<f32>,
     pub font_family: Option<String>,
+    pub font_weight: Option<font::Weight>,
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
@@ -800,15 +801,37 @@ fn apply_builtin_modifier(
         }
         "font_weight" => {
             let token = require_string_or_ident(call.args.first(), "font_weight")?;
-            let lower = token.to_ascii_lowercase();
+            let weight = match token.trim().to_ascii_lowercase().as_str() {
+                "100" | "thin" => font::Weight::Thin,
+                "200" | "extralight" | "extra_light" | "extra-light" | "ultralight" => {
+                    font::Weight::ExtraLight
+                }
+                "300" | "light" => font::Weight::Light,
+                "400" | "normal" | "regular" => font::Weight::Normal,
+                "500" | "medium" => font::Weight::Medium,
+                "600" | "semibold" | "semi_bold" | "semi-bold" | "demibold" => {
+                    font::Weight::Semibold
+                }
+                "700" | "bold" => font::Weight::Bold,
+                "800" | "extrabold" | "extra_bold" | "extra-bold" | "heavy" => {
+                    font::Weight::ExtraBold
+                }
+                "900" | "black" => font::Weight::Black,
+                other => return Err(format!("Unknown font_weight '{other}'")),
+            };
+            style.font_weight = Some(weight);
             style.bold = matches!(
-                lower.as_str(),
-                "bold" | "semibold" | "heavy" | "black" | "600" | "700" | "800" | "900"
+                weight,
+                font::Weight::Semibold
+                    | font::Weight::Bold
+                    | font::Weight::ExtraBold
+                    | font::Weight::Black
             );
         }
         "bold" => {
             let on = call.args.first().map_or(Ok(true), |a| extract_bool(a, "bold"))?;
             style.bold = on;
+            style.font_weight = Some(if on { font::Weight::Bold } else { font::Weight::Normal });
         }
         "italic" => {
             let on = call.args.first().map_or(Ok(true), |a| extract_bool(a, "italic"))?;
@@ -892,7 +915,14 @@ fn apply_builtin_modifier(
         }
         "content_fit" => {
             let tok = require_string_or_ident(call.args.first(), "content_fit")?;
-            style.image_content_fit = Some(tok);
+            let norm = tok.trim().to_ascii_lowercase();
+            match norm.as_str() {
+                "contain" | "fit" | "cover" | "fill" | "stretch" | "fill_bounds" | "none"
+                | "scale_down" | "scaledown" | "scale-down" => {
+                    style.image_content_fit = Some(norm);
+                }
+                other => return Err(format!("Unknown content_fit value '{other}'")),
+            }
         }
         "resizable" => {
             let on = call.args.first().map_or(Ok(true), |a| extract_bool(a, "resizable"))?;

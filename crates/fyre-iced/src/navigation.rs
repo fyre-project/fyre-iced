@@ -40,6 +40,7 @@ pub struct ModalPresentation {
     pub url: String,
     pub title: Option<String>,
     pub entry_key: String,
+    pub background_entry_key: Option<String>,
     pub is_mounted: bool,
 }
 
@@ -269,6 +270,8 @@ impl NavigationCoordinator {
                 self.error_banner = None;
                 self.active_frozen_key = None;
 
+                let prev_entry_key = self.current_entry().map(|e| e.entry_key.clone());
+
                 // Freeze outgoing screen before pushing a new destination.
                 if let (Some(prev), Some(snap)) = (self.current_entry().cloned(), outgoing_snapshot)
                     && matches!(
@@ -303,6 +306,7 @@ impl NavigationCoordinator {
                             url: url.clone(),
                             title: title.clone(),
                             entry_key: resolved_key.clone(),
+                            background_entry_key: prev_entry_key,
                             is_mounted: true,
                         });
                     }
@@ -312,6 +316,7 @@ impl NavigationCoordinator {
                             url: url.clone(),
                             title: title.clone(),
                             entry_key: resolved_key.clone(),
+                            background_entry_key: prev_entry_key,
                             is_mounted: true,
                         });
                     }

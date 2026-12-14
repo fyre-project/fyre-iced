@@ -29,7 +29,7 @@ pub use media::{
     AsyncImagePhase, DEFAULT_IMAGE_CACHE_ENTRIES, FetchedResource, FontLoadOutcome,
     FyreFontRegistry, FyreFontResourceFetcher, FyreImageLoader, FyreImageResourceFetcher,
     MAX_FONT_BYTES, MAX_IMAGE_BYTES, MAX_IMAGE_DIMENSION_PX, RegisteredFontFace, decode_base64,
-    is_valid_sfnt, is_woff_or_woff2,
+    intern_font_family, is_valid_sfnt, is_woff_or_woff2,
 };
 pub use message::{FyreLifecycleContext, FyreMessage};
 pub use navigation::{
@@ -41,8 +41,8 @@ pub use registry::{
     ThrowingCustomViewBuilder, builtin_iced_element_specs,
 };
 pub use renderer::{
-    FyreRenderState, GeometryProbe, MAX_TABLE_COLUMNS, NodeTreeView, RenderOptions, render_tree,
-    widget_id_for_node,
+    FyreRenderState, GeometryProbe, MAX_TABLE_COLUMNS, NodeTreeView, RenderOptions,
+    is_radio_selected, render_tree, widget_id_for_node,
 };
 pub use safe_attrs::{FyreAriaMetadata, SafeAttributes};
 pub use store::{ApplyCommitOutcome, FyreNode, FyreNodeSnapshot, FyreNodeStore, PendingScrollCommand};

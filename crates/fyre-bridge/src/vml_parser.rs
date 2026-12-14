@@ -401,7 +401,18 @@ pub(crate) fn infer_control_state(
             let step = attributes.get("step").and_then(|v| v.trim().parse::<f64>().ok());
             Some(FyreControlState::numeric(value, min, max, step))
         }
-        "PickList" | "Picker" | "ComboBox" | "TabView" | "Radio" | "List" | "Table" => {
+        "Radio" => {
+            let is_checked = if let Some(chk) = attributes.get("checked") {
+                is_truthy_attr(chk)
+            } else if let Some(sel) = attributes.get("selected").or_else(|| attributes.get("selection")) {
+                let val = attributes.get("value").map(String::as_str).unwrap_or("");
+                (!val.is_empty() && sel == val) || is_truthy_attr(sel)
+            } else {
+                false
+            };
+            Some(FyreControlState::Checked(is_checked))
+        }
+        "PickList" | "Picker" | "ComboBox" | "TabView" | "List" | "Table" => {
             let sel = attributes
                 .get("selection")
                 .or_else(|| attributes.get("selected"))
